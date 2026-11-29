@@ -203,10 +203,12 @@ def compute_inset_avoiding_scene_crop(
     source_h: Optional[int],
     panel_w: int,
     panel_h: int,
+    motion_saliency: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, float]:
     """
     Selects a clean main-scene crop matching (panel_w, panel_h) aspect ratio while
-    minimizing overlap with a bounded inset box (e.g. corner or edge webcam overlay).
+    minimizing overlap with a bounded inset box (e.g. corner or edge webcam overlay)
+    and optionally weighting toward high motion saliency regions.
     """
     ix, iy, iw, ih = _extract_rect_coords(inset_box)
     src_w = float(source_w) if source_w and source_w > 0 else 16.0
@@ -283,6 +285,33 @@ def compute_inset_avoiding_scene_crop(
     pool = viable if viable else candidates
     inset_area = max(1e-6, iw * ih)
 
+    sal_grid = (
+        motion_saliency.get("grid")
+        if isinstance(motion_saliency, dict) and isinstance(motion_saliency.get("grid"), list)
+        else None
+    )
+    sal_gh = len(sal_grid) if sal_grid else 0
+    sal_gw = len(sal_grid[0]) if (sal_grid and isinstance(sal_grid[0], list)) else 0
+
+    def _saliency_in_rect(c: Dict[str, float]) -> float:
+        if not sal_grid or sal_gh <= 0 or sal_gw <= 0:
+            return 0.0
+        gx0 = max(0, min(sal_gw - 1, int(math.floor(c["x"] * sal_gw))))
+        gy0 = max(0, min(sal_gh - 1, int(math.floor(c["y"] * sal_gh))))
+        gx1 = max(gx0 + 1, min(sal_gw, int(math.ceil((c["x"] + c["w"]) * sal_gw))))
+        gy1 = max(gy0 + 1, min(sal_gh, int(math.ceil((c["y"] + c["h"]) * sal_gh))))
+        vals: List[float] = []
+        for gy in range(gy0, gy1):
+            row = sal_grid[gy]
+            for gx in range(gx0, gx1):
+                try:
+                    vals.append(float(row[gx]))
+                except (TypeError, ValueError, IndexError):
+                    pass
+        if not vals:
+            return 0.0
+        return sum(vals) / float(len(vals))
+
     def _score(c: Dict[str, float]) -> float:
         x0 = max(ix, c["x"])
         y0 = max(iy, c["y"])
@@ -295,7 +324,14 @@ def compute_inset_avoiding_scene_crop(
         cx = c["x"] + c["w"] * 0.5
         cy = c["y"] + c["h"] * 0.5
         dist = math.hypot(cx - 0.5, cy - 0.5)
-        return -10.0 * overlap_inset - 6.0 * overlap_cand + 1.5 * (cand_area / max_area) - 0.4 * dist
+        sal_bonus = 2.2 * _saliency_in_rect(c)
+        return (
+            -10.0 * overlap_inset
+            - 6.0 * overlap_cand
+            + 1.5 * (cand_area / max_area)
+            + sal_bonus
+            - 0.4 * dist
+        )
 
     best = max(pool, key=_score)
     return {

@@ -40,11 +40,11 @@ fi
 if [ ! -x "backend/.venv/bin/python" ]; then
   echo "[INFO] Creating Python virtual environment in backend/.venv..."
   python3 -m venv "backend/.venv"
-  "backend/.venv/bin/python" -m pip install --upgrade pip
-  "backend/.venv/bin/python" -m pip install -r "backend/requirements.txt"
+  "backend/.venv/bin/python" -m pip install --no-cache-dir --upgrade pip
+  "backend/.venv/bin/python" -m pip install --no-cache-dir -r "backend/requirements.txt"
 elif ! "backend/.venv/bin/python" -c "import fastapi, uvicorn, yt_dlp" >/dev/null 2>&1; then
   echo "[INFO] Installing missing backend Python dependencies..."
-  "backend/.venv/bin/python" -m pip install -r "backend/requirements.txt"
+  "backend/.venv/bin/python" -m pip install --no-cache-dir -r "backend/requirements.txt"
 fi
 
 # 6. Install frontend npm packages if needed

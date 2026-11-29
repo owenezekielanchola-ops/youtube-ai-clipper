@@ -41,6 +41,7 @@ from services.canvas_geometry import (
     project_subject_crop_to_panel,
     resolve_canvas_dimensions,
 )
+from services.cv_grounding import analyze_project_clip
 from services.model_registry import get_gemini_models_chain, get_nvidia_vision_models_chain
 from services.nvidia_client import (
     build_nvidia_vision_user_content,
@@ -2875,6 +2876,202 @@ def _sync_edit_plan_from_calls(
     return updated
 
 
+def run_local_cv_precheck(
+    preview_state: ProjectState,
+    tool_calls: List[ToolCallSchema],
+    downloads_dir: Path,
+) -> Tuple[bool, bool, List[QACheckIssue], List[str], List[ToolCallSchema]]:
+    """
+    Fast 0-token local CV pre-check using PyAV + MediaPipe + static edge persistence:
+    (a) verifies cropped face/inset panels keep faces inside safe margins [0.08..0.92],
+    (b) verifies bounded inset crops stay strictly inside detected inset rectangles (auto-repairing bleed),
+    (c) verifies cropped panels are not blank/solid-black frames.
+    Returns (cv_checked, cv_high_confidence, issues, patches, repaired_calls).
+    """
+    calls = copy.deepcopy(list(tool_calls))
+    issues: List[QACheckIssue] = []
+    patches: List[str] = []
+
+    try:
+        cv = analyze_project_clip(
+            preview_state,
+            downloads_dir,
+            num_frames=12,
+            include_audio=False,
+        )
+    except Exception:
+        return False, False, [], [], calls
+
+    if not cv.get("available") or not cv.get("sampled_frames"):
+        return False, False, [], [], calls
+
+    sampled_frames = cv["sampled_frames"]
+    insets = cv.get("insets") or []
+    faces = cv.get("faces") or []
+    ws = preview_state.workspaceState
+    out_w, out_h = resolve_canvas_dimensions(ws.targetAspectRatio)
+    src_w = preview_state.sourceVideo.width or cv.get("src_width") or 1920
+    src_h = preview_state.sourceVideo.height or cv.get("src_height") or 1080
+
+    # Collect primary-source active panels to inspect: (label, rect_dict, panel_w, panel_h, is_split_panel)
+    targets: List[Tuple[str, Dict[str, float], int, int, bool]] = []
+    ss = ws.splitScreen
+    if ss is not None and ss.enabled:
+        tr = max(0.15, min(0.85, float(ss.topRatio)))
+        is_horiz = getattr(ss, "mode", "vertical_stack") == "horizontal"
+        for pkey in ("top", "bottom"):
+            sid, crop_en, eff = get_split_panel_spec(ss, pkey)
+            if sid != "primary":
+                continue
+            if is_horiz:
+                lw = max(2, (int(round(out_w * tr)) // 2) * 2)
+                pw, ph = (lw, out_h) if pkey == "top" else (max(2, out_w - lw), out_h)
+            else:
+                th = max(2, (int(round(out_h * tr)) // 2) * 2)
+                pw, ph = (out_w, th) if pkey == "top" else (out_w, max(2, out_h - th))
+            if crop_en:
+                targets.append((pkey, dict(eff), pw, ph, True))
+    elif ws.timedCrops:
+        tc0 = ws.timedCrops[0]
+        targets.append(
+            ("single", {"x": float(tc0.x), "y": float(tc0.y), "w": float(tc0.w), "h": float(tc0.h)}, out_w, out_h, False)
+        )
+    elif ws.crop is not None:
+        c = ws.crop
+        targets.append(
+            ("single", {"x": float(c.x), "y": float(c.y), "w": float(c.w), "h": float(c.h)}, out_w, out_h, False)
+        )
+
+    if not targets:
+        # Still verify source frames aren't solid blank
+        targets.append(("full", {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}, out_w, out_h, False))
+
+    rep_rgb = sampled_frames[min(len(sampled_frames) - 1, len(sampled_frames) // 2)][1]
+    fh, fw = rep_rgb.shape[:2]
+
+    for p_label, rect, pw, ph, is_split in targets:
+        rx, ry, rw, rh = float(rect["x"]), float(rect["y"]), float(rect["w"]), float(rect["h"])
+
+        # (c) Blank / solid-black frame check
+        x0 = max(0, min(fw - 2, int(round(rx * fw))))
+        y0 = max(0, min(fh - 2, int(round(ry * fh))))
+        x1 = max(x0 + 2, min(fw, int(round((rx + rw) * fw))))
+        y1 = max(y0 + 2, min(fh, int(round((ry + rh) * fh))))
+        crop_patch = rep_rgb[y0:y1, x0:x1]
+        if crop_patch.size > 0:
+            luma = (
+                0.299 * crop_patch[:, :, 0].astype(float)
+                + 0.587 * crop_patch[:, :, 1].astype(float)
+                + 0.114 * crop_patch[:, :, 2].astype(float)
+            )
+            if float(luma.mean()) < 4.0 or float(luma.std()) < 2.5:
+                issues.append(
+                    QACheckIssue(
+                        layer="layer1_deterministic",
+                        code="cv_blank_panel",
+                        severity="error",
+                        message=f"CV pre-check: '{p_label}' panel crop appears blank or solid black.",
+                    )
+                )
+
+        if p_label == "full":
+            continue
+
+        # (b) Bounded inset bleed check (>2% outside detected persistent inset)
+        matched_inset = next(
+            (ins for ins in insets if compute_crop_iou(rect, ins) >= 0.35),
+            None,
+        )
+        if matched_inset is not None:
+            ix0, iy0 = float(matched_inset["x"]), float(matched_inset["y"])
+            ix1, iy1 = ix0 + float(matched_inset["w"]), iy0 + float(matched_inset["h"])
+            bleed = max(
+                ix0 - rx,
+                iy0 - ry,
+                (rx + rw) - ix1,
+                (ry + rh) - iy1,
+            )
+            if bleed > 0.02:
+                fa = matched_inset.get("face_anchor")
+                ax = fa.get("x") if isinstance(fa, dict) else None
+                ay = fa.get("y") if isinstance(fa, dict) else None
+                repaired_rect = project_subject_crop_to_panel(
+                    matched_inset,
+                    src_w,
+                    src_h,
+                    pw,
+                    ph,
+                    padding=0.0,
+                    inscribe_inside_box=True,
+                    anchor_x=ax,
+                    anchor_y=ay,
+                )
+                patched_here = False
+                if is_split and p_label in {"top", "bottom"}:
+                    for tc in calls:
+                        if tc.name == "set_split_screen" and isinstance(tc.arguments, dict):
+                            crop_d = {**repaired_rect, "fit_mode": "cover"}
+                            tc.arguments = {**tc.arguments, f"{p_label}_crop": crop_d}
+                            if isinstance(tc.arguments.get(f"{p_label}_panel"), dict):
+                                tc.arguments[f"{p_label}_panel"] = {
+                                    **tc.arguments[f"{p_label}_panel"],
+                                    "crop_enabled": True,
+                                    "crop": crop_d,
+                                }
+                            patched_here = True
+                        elif tc.name == "update_split_panel" and isinstance(tc.arguments, dict) and tc.arguments.get("panel") == p_label:
+                            tc.arguments = {**tc.arguments, "crop": {**repaired_rect, "fit_mode": "cover"}}
+                            patched_here = True
+                elif p_label == "single":
+                    for tc in calls:
+                        if tc.name == "set_video_crop" and isinstance(tc.arguments, dict):
+                            tc.arguments = {**tc.arguments, **repaired_rect}
+                            patched_here = True
+                if patched_here:
+                    rx, ry, rw, rh = (
+                        repaired_rect["x"],
+                        repaired_rect["y"],
+                        repaired_rect["w"],
+                        repaired_rect["h"],
+                    )
+                    patches.append(f"CV inscribed {p_label} crop strictly inside bounded inset")
+                issues.append(
+                    QACheckIssue(
+                        layer="layer1_deterministic",
+                        code="cv_inset_bleed",
+                        severity="warning" if patched_here else "error",
+                        message=f"CV pre-check: '{p_label}' crop bled {bleed*100:.1f}% outside detected bounded inset.",
+                    )
+                )
+
+        # (a) Face safe-margin check [0.08..0.92]
+        for ft in faces:
+            fb = ft.get("box") or {}
+            if not fb:
+                continue
+            fcx = float(fb["x"]) + float(fb["w"]) * 0.5
+            fcy = float(fb["y"]) + float(fb["h"]) * 0.5
+            if (rx - 0.02) <= fcx <= (rx + rw + 0.02) and (ry - 0.02) <= fcy <= (ry + rh + 0.02):
+                rel_x = (fcx - rx) / max(1e-4, rw)
+                rel_y = (fcy - ry) / max(1e-4, rh)
+                if not (0.08 <= rel_x <= 0.92 and 0.08 <= rel_y <= 0.92):
+                    issues.append(
+                        QACheckIssue(
+                            layer="layer1_deterministic",
+                            code="cv_face_margin",
+                            severity="error",
+                            message=(
+                                f"CV pre-check: face center ({rel_x:.2f}, {rel_y:.2f}) in '{p_label}' "
+                                "panel sits outside safe margins [0.08..0.92]."
+                            ),
+                        )
+                    )
+                    break
+
+    cv_high_confidence = (len(issues) == 0 and len(patches) == 0)
+    return True, cv_high_confidence, issues, patches, calls
+
+
 def run_pre_delivery_self_check(
     prompt: str,
     project_state: ProjectState,
@@ -2947,7 +3144,26 @@ def run_pre_delivery_self_check(
     elif not touches_visuals:
         vision_skip_reason = "Edit does not alter visual layout, captions, or pacing."
     else:
-        for round_num in range(1, eff_max_rounds + 1):
+        pre_cv_state = apply_tool_calls_to_project_state_preview(
+            project_state, patched_calls, auto_captions=auto_captions
+        )
+        cv_checked, cv_high_confidence, cv_issues, cv_patches, patched_calls = run_local_cv_precheck(
+            pre_cv_state, patched_calls, downloads_dir  # type: ignore[arg-type]
+        )
+        if cv_issues:
+            all_issues.extend(cv_issues)
+        if cv_patches:
+            all_patches.extend(cv_patches)
+            current_plan = _sync_edit_plan_from_calls(current_plan, project_state, patched_calls)
+
+        # Cap VLM Critic to 1 round when local CV QA + Layer 1 already pass with high confidence
+        critic_round_cap = (
+            1
+            if (cv_checked and cv_high_confidence and layer1_ok and not all_patches and not all_issues)
+            else eff_max_rounds
+        )
+
+        for round_num in range(1, critic_round_cap + 1):
             if round_num > 1:
                 l1_ok_r, l1_issues_r, patched_calls, l1_patches_r = run_pre_delivery_deterministic_qa(
                     prompt, project_state, patched_calls, edit_plan=current_plan
@@ -3038,7 +3254,7 @@ def run_pre_delivery_self_check(
             first_detail = critic_issues[0].detail if critic_issues else "critic flagged visual/edit issue"
             short_detail = first_detail[:80] + ("..." if len(first_detail) > 80 else "")
 
-            if round_num >= eff_max_rounds:
+            if round_num >= critic_round_cap:
                 final_verdict = "FALLBACK"
                 round_summaries.append(
                     CriticRoundSummary(
@@ -3102,6 +3318,7 @@ def run_pre_delivery_self_check(
     detected_panel_crops = _extract_detected_panel_crops(final_preview)
     overall_ok = (layer1_ok or bool(all_patches)) and (layer2_ok is not False)
 
+    critic_cap_used = locals().get("critic_round_cap", eff_max_rounds)
     report = QAReport(
         passed=overall_ok,
         layer1_passed=layer1_ok or bool(all_patches),
@@ -3113,7 +3330,7 @@ def run_pre_delivery_self_check(
         visionChecked=vision_checked,
         visionSkipReason=vision_skip_reason,
         roundsRun=rounds_run,
-        maxRounds=eff_max_rounds,
+        maxRounds=critic_cap_used,
         finalVerdict=final_verdict,
         reviewerModel=reviewer_model,
         detectedPanelCrops=detected_panel_crops,

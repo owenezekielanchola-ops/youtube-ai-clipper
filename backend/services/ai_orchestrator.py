@@ -31,6 +31,7 @@ from schemas import (
 from services.ai_racer import race_ai_candidates
 from services.canvas_geometry import (
     compute_crop_iou,
+    compute_inset_avoiding_scene_crop,
     get_split_panel_spec,
     is_dual_source_split,
     is_overlapping_split_crops,
@@ -6009,11 +6010,20 @@ def parse_split_screen_intent(
         if dir_sp.get("enabled", True):
             top_conv = _panel_from_dir(dir_sp.get("top") or {})
             bot_conv = _panel_from_dir(dir_sp.get("bottom") or {})
+            has_explicit_ratio = bool(
+                re.search(r"\b\d{2}\s*/\s*\d{2}\b", low)
+                or re.search(r"\b\d{2}\s*%\s*(?:top|bottom|split)\b", low)
+                or (
+                    dir_sp.get("top_ratio") is not None
+                    and abs(float(dir_sp.get("top_ratio", 0.5)) - 0.5) > 0.01
+                )
+            )
             return {
                 "is_split_request": True,
                 "is_followup_panel_update": False,
                 "mode": dir_sp.get("mode", "vertical_stack"),
                 "top_ratio": float(dir_sp.get("top_ratio", 0.5)),
+                "has_explicit_ratio": has_explicit_ratio,
                 "top": top_conv,
                 "bottom": bot_conv,
                 "needs_vision": bool(top_conv["crop_enabled"] or bot_conv["crop_enabled"]),
@@ -6183,34 +6193,99 @@ def parse_split_screen_intent(
             bot_info["crop_enabled"] = True
             bot_info["query"] = "primary subject"
 
-    # Extract split ratio if user mentioned e.g. 40/60 or 30%
+    # Extract split ratio if user mentioned e.g. 40/60 or 50/50 or 35%
     top_ratio = 0.5
+    has_explicit_ratio = False
     ratio_m = re.search(r"\b(\d{2})\s*/\s*(\d{2})\b", low)
     if ratio_m:
         r1 = int(ratio_m.group(1))
         if 25 <= r1 <= 75:
             top_ratio = round(r1 / 100.0, 2)
+            has_explicit_ratio = True
+    else:
+        pct_m = re.search(r"\b(\d{2})\s*%\s*(?:top|bottom|split)\b", low)
+        if pct_m:
+            r1 = int(pct_m.group(1))
+            if 25 <= r1 <= 75:
+                top_ratio = round(r1 / 100.0, 2)
+                has_explicit_ratio = True
 
     return {
         "is_split_request": True,
         "is_followup_panel_update": False,
         "mode": mode,
         "top_ratio": top_ratio,
+        "has_explicit_ratio": has_explicit_ratio,
         "top": top_info,
         "bottom": bot_info,
         "needs_vision": bool(top_info["crop_enabled"] or bot_info["crop_enabled"]),
     }
 
 
-def _resolve_panel_crop_box(
+def _derive_inset_split_top_ratio(
+    inset_box: Any,
+    source_w: Optional[int],
+    source_h: Optional[int],
+    out_w: int,
+    out_h: int,
+) -> float:
+    """
+    Dynamically derives vertical-stack topRatio (clamped 0.34..0.52) so a top panel
+    matches a bounded inset's natural pixel aspect ratio cleanly.
+    """
+    bw = max(0.05, float(inset_box.w if hasattr(inset_box, "w") else inset_box.get("w", 0.4)))
+    bh = max(0.05, float(inset_box.h if hasattr(inset_box, "h") else inset_box.get("h", 0.3)))
+    sw = float(source_w) if source_w and source_w > 0 else 1920.0
+    sh = float(source_h) if source_h and source_h > 0 else 1080.0
+    inset_aspect = (bw * sw) / max(1.0, bh * sh)
+    ideal_ratio = float(out_w) / max(1.0, float(out_h) * max(0.2, inset_aspect))
+    return round(max(0.34, min(0.52, ideal_ratio)), 3)
+
+
+def _is_main_scene_panel_query(query: str) -> bool:
+    tokens = set(re.findall(r"[a-z0-9]+", (query or "").lower()))
+    main_scene_tokens = {
+        "gameplay", "game", "action", "scene", "main", "screen", "stage",
+        "background", "world", "video", "arena", "field", "court", "match",
+        "desktop", "browser", "slide", "presentation", "content", "footage",
+    }
+    tight_subject_tokens = {
+        "webcam", "facecam", "face", "hud", "minimap", "health", "logo",
+        "chat", "speaker", "creator", "streamer", "person", "man", "woman", "portrait",
+    }
+    return bool((tokens & main_scene_tokens) and not (tokens & tight_subject_tokens))
+
+
+def _match_cv_inset_metadata(
+    cand: VideoCropRect,
+    visual_plan: Optional[Dict[str, Any]],
+) -> Tuple[bool, Optional[Dict[str, float]]]:
+    if not visual_plan:
+        return False, None
+    cv_g = visual_plan.get("cv_grounding")
+    if not isinstance(cv_g, dict):
+        return False, None
+    for ins in cv_g.get("insets") or []:
+        if not isinstance(ins, dict):
+            continue
+        if compute_crop_iou(cand, ins) >= 0.65:
+            fa = ins.get("face_anchor")
+            return True, dict(fa) if isinstance(fa, dict) else None
+    return False, None
+
+
+def _resolve_panel_crop_meta(
     visual_plan: Optional[Dict[str, Any]],
     query: str,
     panel_key: str,
     exclude_box: Optional[VideoCropRect] = None,
-) -> Optional[VideoCropRect]:
-    """Dynamically resolves a panel's crop box from Vision AI output without hardcoded object names."""
+) -> Tuple[Optional[VideoCropRect], bool, Optional[Dict[str, float]]]:
+    """
+    Dynamically resolves a panel's crop box from Vision AI + CV grounding output,
+    returning (crop_rect, is_bounded_inset, face_anchor).
+    """
     if not visual_plan:
-        return None
+        return None, False, None
 
     q_tokens = {
         tok
@@ -6277,7 +6352,14 @@ def _resolve_panel_crop_box(
                         better_subject_exists = True
                         break
             if not better_subject_exists and (exclude_box is None or compute_crop_iou(cand, exclude_box) <= 0.78):
-                return cand
+                is_ins = bool(pc.get("is_bounded_inset"))
+                fa = dict(pc["face_anchor"]) if isinstance(pc.get("face_anchor"), dict) else None
+                if not is_ins:
+                    cv_ins, cv_fa = _match_cv_inset_metadata(cand, visual_plan)
+                    if cv_ins:
+                        is_ins = True
+                        fa = fa or cv_fa
+                return cand, is_ins, fa
 
     for step in visual_plan.get("planned_steps") or []:
         if isinstance(step, dict) and step.get("action") == "set_split_screen":
@@ -6293,12 +6375,14 @@ def _resolve_panel_crop_box(
                     fitMode="cover",
                 )
                 if exclude_box is None or compute_crop_iou(cand_s, exclude_box) <= 0.78:
-                    return cand_s
+                    cv_ins, cv_fa = _match_cv_inset_metadata(cand_s, visual_plan)
+                    return cand_s, cv_ins, cv_fa
 
     if not subjects:
-        return None
+        return None, False, None
 
     best_sub = None
+    best_sub_dict: Optional[Dict[str, Any]] = None
     best_score = -1.0
     for idx, sub in enumerate(subjects):
         norm_b = normalize_vision_box(sub.get("box") if sub.get("box") is not None else sub.get("box_2d"))
@@ -6319,20 +6403,55 @@ def _resolve_panel_crop_box(
         if score > best_score:
             best_score = score
             best_sub = cand_rect
+            best_sub_dict = sub
 
     if best_sub is not None:
-        return best_sub
+        is_ins = bool(best_sub_dict.get("is_bounded_inset")) if best_sub_dict else False
+        fa = (
+            dict(best_sub_dict["face_anchor"])
+            if best_sub_dict and isinstance(best_sub_dict.get("face_anchor"), dict)
+            else None
+        )
+        if not is_ins:
+            cv_ins, cv_fa = _match_cv_inset_metadata(best_sub, visual_plan)
+            if cv_ins:
+                is_ins = True
+                fa = fa or cv_fa
+        return best_sub, is_ins, fa
     if exclude_box is None:
         norm_b0 = normalize_vision_box(subjects[0].get("box") if subjects[0].get("box") is not None else subjects[0].get("box_2d"))
         if norm_b0 is not None:
-            return VideoCropRect(
+            rect0 = VideoCropRect(
                 x=norm_b0["x"],
                 y=norm_b0["y"],
                 w=norm_b0["w"],
                 h=norm_b0["h"],
                 fitMode="cover",
             )
-    return None
+            is_ins0 = bool(subjects[0].get("is_bounded_inset"))
+            fa0 = (
+                dict(subjects[0]["face_anchor"])
+                if isinstance(subjects[0].get("face_anchor"), dict)
+                else None
+            )
+            if not is_ins0:
+                cv_ins0, cv_fa0 = _match_cv_inset_metadata(rect0, visual_plan)
+                if cv_ins0:
+                    is_ins0 = True
+                    fa0 = fa0 or cv_fa0
+            return rect0, is_ins0, fa0
+    return None, False, None
+
+
+def _resolve_panel_crop_box(
+    visual_plan: Optional[Dict[str, Any]],
+    query: str,
+    panel_key: str,
+    exclude_box: Optional[VideoCropRect] = None,
+) -> Optional[VideoCropRect]:
+    """Dynamically resolves a panel's crop box from Vision AI output without hardcoded object names."""
+    rect, _, _ = _resolve_panel_crop_meta(visual_plan, query, panel_key, exclude_box=exclude_box)
+    return rect
 
 
 def _build_single_subject_cover_crop(
@@ -6516,9 +6635,6 @@ def detect_auto_split_screen(
         sb = speaker_sub["box"]
         ab = action_sub["box"]
         out_w, out_h = resolve_canvas_dimensions(effective_ratio)
-        top_ratio_auto = 0.45
-        top_h_auto = max(2, (int(round(out_h * top_ratio_auto)) // 2) * 2)
-        bot_h_auto = max(2, out_h - top_h_auto)
         src_w = project_state.sourceVideo.width
         src_h = project_state.sourceVideo.height
         raw_top = {
@@ -6533,8 +6649,51 @@ def detect_auto_split_screen(
             "w": float(ab.get("w", 1.0)),
             "h": float(ab.get("h", 0.8)),
         }
-        proj_top = project_subject_crop_to_panel(raw_top, src_w, src_h, out_w, top_h_auto, padding=0.0)
-        proj_bot = project_subject_crop_to_panel(raw_bot, src_w, src_h, out_w, bot_h_auto, padding=0.0)
+        top_is_inset = bool(speaker_sub.get("is_bounded_inset"))
+        top_anchor = speaker_sub.get("face_anchor") if isinstance(speaker_sub.get("face_anchor"), dict) else None
+        if not top_is_inset:
+            cv_ins, cv_fa = _match_cv_inset_metadata(
+                VideoCropRect(x=raw_top["x"], y=raw_top["y"], w=raw_top["w"], h=raw_top["h"], fitMode="cover"),
+                visual_plan,
+            )
+            if cv_ins:
+                top_is_inset = True
+                top_anchor = top_anchor or cv_fa
+
+        top_ratio_auto = (
+            _derive_inset_split_top_ratio(raw_top, src_w, src_h, out_w, out_h)
+            if top_is_inset
+            else 0.45
+        )
+        top_h_auto = max(2, (int(round(out_h * top_ratio_auto)) // 2) * 2)
+        bot_h_auto = max(2, out_h - top_h_auto)
+
+        if top_is_inset:
+            ax = top_anchor.get("x") if isinstance(top_anchor, dict) else None
+            ay = top_anchor.get("y") if isinstance(top_anchor, dict) else None
+            proj_top = project_subject_crop_to_panel(
+                raw_top,
+                src_w,
+                src_h,
+                out_w,
+                top_h_auto,
+                padding=0.0,
+                inscribe_inside_box=True,
+                anchor_x=ax,
+                anchor_y=ay,
+            )
+            motion_sal = ((visual_plan or {}).get("cv_grounding") or {}).get("motion_saliency")
+            proj_bot = compute_inset_avoiding_scene_crop(
+                raw_top,
+                src_w,
+                src_h,
+                out_w,
+                bot_h_auto,
+                motion_saliency=motion_sal,
+            )
+        else:
+            proj_top = project_subject_crop_to_panel(raw_top, src_w, src_h, out_w, top_h_auto, padding=0.0)
+            proj_bot = project_subject_crop_to_panel(raw_bot, src_w, src_h, out_w, bot_h_auto, padding=0.0)
         top_crop = VideoCropRect(
             x=proj_top["x"],
             y=proj_top["y"],
@@ -6926,7 +7085,7 @@ def build_grounded_edit_plan(
         next_crop = cur_target.crop.model_copy()
         if next_crop_enabled:
             exclude_rect = cur_other.crop if (next_source_id == cur_other.sourceId and cur_other.cropEnabled) else None
-            vis_box = _resolve_panel_crop_box(
+            vis_box, vis_is_inset, vis_anchor = _resolve_panel_crop_meta(
                 visual_plan,
                 str(pinfo.get("query") or "primary subject"),
                 target_key,
@@ -6946,7 +7105,41 @@ def build_grounded_edit_plan(
                 else:
                     sec_f = next((sv for sv in (project_state.secondaryVideos or []) if sv.id == next_source_id), None)
                     sw_f, sh_f = (sec_f.width, sec_f.height) if sec_f else (None, None)
-                proj_f = project_subject_crop_to_panel(vis_box, sw_f, sh_f, pw_f, ph_f, padding=0.0)
+                if vis_is_inset:
+                    ax_f = vis_anchor.get("x") if isinstance(vis_anchor, dict) else None
+                    ay_f = vis_anchor.get("y") if isinstance(vis_anchor, dict) else None
+                    proj_f = project_subject_crop_to_panel(
+                        vis_box,
+                        sw_f,
+                        sh_f,
+                        pw_f,
+                        ph_f,
+                        padding=0.0,
+                        inscribe_inside_box=True,
+                        anchor_x=ax_f,
+                        anchor_y=ay_f,
+                    )
+                else:
+                    other_is_ins = (
+                        cur_other.cropEnabled
+                        and next_source_id == cur_other.sourceId
+                        and _match_cv_inset_metadata(cur_other.crop, visual_plan)[0]
+                    )
+                    if other_is_ins and (
+                        _is_main_scene_panel_query(str(pinfo.get("query") or ""))
+                        or compute_crop_iou(vis_box, cur_other.crop) > 0.15
+                    ):
+                        motion_sal = ((visual_plan or {}).get("cv_grounding") or {}).get("motion_saliency")
+                        proj_f = compute_inset_avoiding_scene_crop(
+                            cur_other.crop,
+                            sw_f,
+                            sh_f,
+                            pw_f,
+                            ph_f,
+                            motion_saliency=motion_sal,
+                        )
+                    else:
+                        proj_f = project_subject_crop_to_panel(vis_box, sw_f, sh_f, pw_f, ph_f, padding=0.0)
                 next_crop = VideoCropRect(
                     x=proj_f["x"],
                     y=proj_f["y"],
@@ -7032,28 +7225,32 @@ def build_grounded_edit_plan(
         out_w, out_h = resolve_canvas_dimensions(effective_aspect)
         split_mode = split_intent.get("mode", "vertical_stack")
         split_top_ratio = max(0.15, min(0.85, float(split_intent.get("top_ratio", 0.5))))
+        has_explicit_ratio = bool(split_intent.get("has_explicit_ratio"))
 
-        def _panel_dims(pkey: str) -> Tuple[int, int]:
-            if split_mode == "horizontal":
-                lw = max(2, (int(round(out_w * split_top_ratio)) // 2) * 2)
-                return (lw, out_h) if pkey == "top" else (max(2, out_w - lw), out_h)
-            th = max(2, (int(round(out_h * split_top_ratio)) // 2) * 2)
-            return (out_w, th) if pkey == "top" else (out_w, max(2, out_h - th))
-
-        def _build_explicit_panel(pkey: str, exclude_rect: Optional[VideoCropRect]) -> SplitScreenPanel:
+        def _resolve_raw_panel_candidate(
+            pkey: str, exclude_rect: Optional[VideoCropRect]
+        ) -> Dict[str, Any]:
             pinfo = split_intent.get(pkey) or {}
             llm_p = llm_args.get(f"{pkey}_panel") or llm_args.get(f"{pkey}Panel") or {}
-            llm_c = llm_args.get(f"{pkey}_crop") or llm_args.get(f"{pkey}Crop") or (llm_p.get("crop") if isinstance(llm_p, dict) else {})
-            src_id = str(pinfo.get("source_id") or (llm_p.get("source_id") if isinstance(llm_p, dict) else None) or "primary")
+            llm_c = llm_args.get(f"{pkey}_crop") or llm_args.get(f"{pkey}Crop") or (
+                llm_p.get("crop") if isinstance(llm_p, dict) else {}
+            )
+            src_id = str(
+                pinfo.get("source_id")
+                or (llm_p.get("source_id") if isinstance(llm_p, dict) else None)
+                or "primary"
+            )
             crop_en = bool(pinfo.get("crop_enabled"))
+            raw_rect: Optional[VideoCropRect] = None
+            is_inset = False
+            face_anchor: Optional[Dict[str, float]] = None
             if crop_en:
-                vis_box = _resolve_panel_crop_box(
+                vis_box, is_inset, face_anchor = _resolve_panel_crop_meta(
                     visual_plan,
                     str(pinfo.get("query") or "primary subject"),
                     pkey,
                     exclude_box=exclude_rect,
                 )
-                raw_rect: Optional[VideoCropRect] = None
                 if vis_box is not None:
                     raw_rect = vis_box
                 else:
@@ -7066,15 +7263,121 @@ def build_grounded_edit_plan(
                             h=norm_llm["h"],
                             fitMode="contain" if isinstance(llm_c, dict) and llm_c.get("fit_mode") == "contain" else "cover",
                         )
-                if raw_rect is not None:
-                    if src_id == "primary":
-                        src_w = project_state.sourceVideo.width
-                        src_h = project_state.sourceVideo.height
-                    else:
-                        sec_obj = next((sv for sv in (project_state.secondaryVideos or []) if sv.id == src_id), None)
-                        src_w = sec_obj.width if sec_obj else None
-                        src_h = sec_obj.height if sec_obj else None
-                    pw, ph = _panel_dims(pkey)
+                        is_inset, face_anchor = _match_cv_inset_metadata(raw_rect, visual_plan)
+            if src_id == "primary":
+                src_w = project_state.sourceVideo.width
+                src_h = project_state.sourceVideo.height
+            else:
+                sec_obj = next((sv for sv in (project_state.secondaryVideos or []) if sv.id == src_id), None)
+                src_w = sec_obj.width if sec_obj else None
+                src_h = sec_obj.height if sec_obj else None
+            return {
+                "pinfo": pinfo,
+                "src_id": src_id,
+                "src_w": src_w,
+                "src_h": src_h,
+                "crop_en": crop_en,
+                "raw_rect": raw_rect,
+                "is_inset": is_inset,
+                "face_anchor": face_anchor,
+            }
+
+        top_cand = _resolve_raw_panel_candidate("top", None)
+        bot_exclude_raw = (
+            top_cand["raw_rect"]
+            if (
+                top_cand["crop_en"]
+                and top_cand["raw_rect"] is not None
+                and top_cand["src_id"] == (split_intent.get("bottom") or {}).get("source_id", "primary")
+            )
+            else None
+        )
+        bot_cand = _resolve_raw_panel_candidate("bottom", bot_exclude_raw)
+
+        # Dynamically derive topRatio (0.34..0.52) to match bounded inset aspect ratio when user gave no explicit ratio
+        if (
+            not has_explicit_ratio
+            and split_mode == "vertical_stack"
+            and top_cand["is_inset"]
+            and top_cand["raw_rect"] is not None
+        ):
+            split_top_ratio = _derive_inset_split_top_ratio(
+                top_cand["raw_rect"],
+                top_cand["src_w"],
+                top_cand["src_h"],
+                out_w,
+                out_h,
+            )
+
+        def _panel_dims(pkey: str) -> Tuple[int, int]:
+            if split_mode == "horizontal":
+                lw = max(2, (int(round(out_w * split_top_ratio)) // 2) * 2)
+                return (lw, out_h) if pkey == "top" else (max(2, out_w - lw), out_h)
+            th = max(2, (int(round(out_h * split_top_ratio)) // 2) * 2)
+            return (out_w, th) if pkey == "top" else (out_w, max(2, out_h - th))
+
+        motion_sal = ((visual_plan or {}).get("cv_grounding") or {}).get("motion_saliency")
+
+        def _finalize_panel(
+            pkey: str,
+            cand: Dict[str, Any],
+            other_cand: Dict[str, Any],
+        ) -> SplitScreenPanel:
+            pinfo = cand["pinfo"]
+            src_id = cand["src_id"]
+            src_w, src_h = cand["src_w"], cand["src_h"]
+            crop_en = cand["crop_en"]
+            raw_rect = cand["raw_rect"]
+            if crop_en:
+                pw, ph = _panel_dims(pkey)
+                if cand["is_inset"] and raw_rect is not None:
+                    fa = cand.get("face_anchor")
+                    ax = fa.get("x") if isinstance(fa, dict) else None
+                    ay = fa.get("y") if isinstance(fa, dict) else None
+                    proj = project_subject_crop_to_panel(
+                        raw_rect,
+                        src_w,
+                        src_h,
+                        pw,
+                        ph,
+                        padding=0.0,
+                        inscribe_inside_box=True,
+                        anchor_x=ax,
+                        anchor_y=ay,
+                    )
+                    crop_rect = VideoCropRect(
+                        x=proj["x"],
+                        y=proj["y"],
+                        w=proj["w"],
+                        h=proj["h"],
+                        fitMode=raw_rect.fitMode,
+                    )
+                elif (
+                    other_cand["is_inset"]
+                    and other_cand["raw_rect"] is not None
+                    and src_id == other_cand["src_id"]
+                    and (
+                        _is_main_scene_panel_query(str(pinfo.get("query") or ""))
+                        or raw_rect is None
+                        or compute_crop_iou(raw_rect, other_cand["raw_rect"]) > 0.15
+                    )
+                ):
+                    proj = compute_inset_avoiding_scene_crop(
+                        other_cand["raw_rect"],
+                        src_w,
+                        src_h,
+                        pw,
+                        ph,
+                        motion_saliency=motion_sal,
+                    )
+                    crop_rect = VideoCropRect(
+                        x=proj["x"],
+                        y=proj["y"],
+                        w=proj["w"],
+                        h=proj["h"],
+                        fitMode=raw_rect.fitMode if raw_rect is not None else "cover",
+                    )
+                elif raw_rect is not None:
                     proj = project_subject_crop_to_panel(raw_rect, src_w, src_h, pw, ph, padding=0.0)
                     crop_rect = VideoCropRect(
                         x=proj["x"],
@@ -7102,14 +7405,13 @@ def build_grounded_edit_plan(
                 volume=vol,
             )
 
-        top_panel = _build_explicit_panel("top", None)
-        bot_exclude = top_panel.crop if (top_panel.cropEnabled and top_panel.sourceId == (split_intent.get("bottom") or {}).get("source_id", "primary")) else None
-        bot_panel = _build_explicit_panel("bottom", bot_exclude)
+        top_panel = _finalize_panel("top", top_cand, bot_cand)
+        bot_panel = _finalize_panel("bottom", bot_cand, top_cand)
 
         candidate_split = SplitScreenLayout(
             enabled=True,
             mode=split_intent.get("mode", "vertical_stack"),
-            topRatio=float(split_intent.get("top_ratio", 0.5)),
+            topRatio=split_top_ratio,
             topPanel=top_panel,
             bottomPanel=bot_panel,
             topCrop=top_panel.crop,

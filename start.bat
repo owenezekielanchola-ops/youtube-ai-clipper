@@ -95,7 +95,7 @@ if exist "backend\.venv\Scripts\python.exe" (
     "!PYTHON_RUN!" -c "import fastapi, uvicorn, yt_dlp, groq" >nul 2>&1
     if errorlevel 1 (
         echo [INFO] Installing missing backend Python dependencies...
-        "!PYTHON_RUN!" -m pip install -r "backend\requirements.txt" imageio-ffmpeg
+        "!PYTHON_RUN!" -m pip install --no-cache-dir -r "backend\requirements.txt" imageio-ffmpeg
     )
 ) else (
     "%PYTHON_EXE%" -c "import fastapi, uvicorn, yt_dlp, groq" >nul 2>&1
@@ -112,8 +112,8 @@ if exist "backend\.venv\Scripts\python.exe" (
         )
         set "PYTHON_RUN=%~dp0backend\.venv\Scripts\python.exe"
         echo [INFO] Installing backend Python dependencies...
-        "!PYTHON_RUN!" -m pip install --upgrade pip
-        "!PYTHON_RUN!" -m pip install -r "backend\requirements.txt" imageio-ffmpeg
+        "!PYTHON_RUN!" -m pip install --no-cache-dir --upgrade pip
+        "!PYTHON_RUN!" -m pip install --no-cache-dir -r "backend\requirements.txt" imageio-ffmpeg
         if errorlevel 1 (
             echo [ERROR] Failed to install backend Python dependencies.
             pause

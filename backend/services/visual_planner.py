@@ -22,6 +22,14 @@ from services.canvas_geometry import (
     normalize_vision_box,
     project_source_points_to_canvas,
 )
+from services.cv_grounding import (
+    analyze_project_clip,
+    encode_rgb_to_jpeg,
+    render_som_annotated_frame,
+    sample_timeline_frames_pyav,
+    snap_box_to_local_features,
+    total_timeline_duration,
+)
 from services.model_registry import (
     get_gemini_models_chain,
     get_nvidia_vision_models_chain,
@@ -487,7 +495,12 @@ def _clamp(val: Any, lo: float, hi: float, default: float) -> float:
         return default
 
 
-def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str, Any]:
+def _sanitize_visual_plan(
+    raw: Dict[str, Any],
+    total_tl_dur: float,
+    som_proposals: Optional[List[Dict[str, Any]]] = None,
+    cv_analysis: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     max_t = max(0.5, float(total_tl_dur))
     plan: Dict[str, Any] = {
         "scene_summary": str(raw.get("scene_summary") or "Analyzed active timeline video.")[:500],
@@ -497,6 +510,53 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
         "planned_steps": [],
         "recommended_sfx_moods": [],
     }
+    if cv_analysis and cv_analysis.get("available"):
+        plan["cv_grounding"] = {
+            "insets": [dict(i) for i in (cv_analysis.get("insets") or [])],
+            "faces": [dict(f) for f in (cv_analysis.get("faces") or [])],
+            "motion_saliency": cv_analysis.get("motion_saliency") or {},
+            "shot_cuts": list(cv_analysis.get("shot_cuts") or []),
+        }
+
+    prop_by_id: Dict[int, Dict[str, Any]] = {}
+    for p in som_proposals or []:
+        try:
+            prop_by_id[int(p["id"])] = p
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    rep_frame = cv_analysis.get("rep_frame_rgb") if isinstance(cv_analysis, dict) else None
+
+    def _resolve_spatial_box(
+        item: Any,
+        raw_inner: Any,
+    ) -> Tuple[Optional[Dict[str, float]], bool, Optional[Dict[str, float]], bool]:
+        """Returns (box, is_bounded_inset, face_anchor, from_proposal)."""
+        if isinstance(item, dict) and item.get("proposal_id") is not None:
+            try:
+                pid = int(item["proposal_id"])
+            except (TypeError, ValueError):
+                pid = -1
+            prop = prop_by_id.get(pid)
+            if prop is not None and isinstance(prop.get("box"), dict):
+                return (
+                    dict(prop["box"]),
+                    bool(prop.get("is_bounded_inset")),
+                    dict(prop["face_anchor"]) if isinstance(prop.get("face_anchor"), dict) else None,
+                    True,
+                )
+        norm_b = normalize_vision_box(raw_inner)
+        if norm_b is None:
+            return None, False, None, False
+        if cv_analysis and cv_analysis.get("available"):
+            snapped = snap_box_to_local_features(norm_b, cv_analysis, frame_rgb=rep_frame)
+            return (
+                snapped["box"],
+                bool(snapped.get("is_bounded_inset")),
+                snapped.get("face_anchor"),
+                False,
+            )
+        return norm_b, False, None, False
 
     raw_pc = raw.get("panel_crops")
     if isinstance(raw_pc, dict):
@@ -512,46 +572,67 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
                         else pbox
                     )
                 )
-                norm_pc = normalize_vision_box(raw_inner)
+                norm_pc, is_inset, f_anchor, from_prop = _resolve_spatial_box(pbox, raw_inner)
                 if norm_pc is not None:
-                    plan["panel_crops"][pkey] = {
+                    entry_pc: Dict[str, Any] = {
                         "x": norm_pc["x"],
                         "y": norm_pc["y"],
                         "w": norm_pc["w"],
                         "h": norm_pc["h"],
                         "label": str(pbox.get("label") or "")[:80],
+                        "is_bounded_inset": is_inset,
+                        "_from_proposal": from_prop,
                     }
+                    if f_anchor is not None:
+                        entry_pc["face_anchor"] = f_anchor
+                    plan["panel_crops"][pkey] = entry_pc
             elif isinstance(pbox, (list, tuple)) and len(pbox) == 4:
-                norm_pc = normalize_vision_box(pbox)
+                norm_pc, is_inset, f_anchor, from_prop = _resolve_spatial_box(None, pbox)
                 if norm_pc is not None:
-                    plan["panel_crops"][pkey] = {
+                    entry_pc = {
                         "x": norm_pc["x"],
                         "y": norm_pc["y"],
                         "w": norm_pc["w"],
                         "h": norm_pc["h"],
                         "label": "",
+                        "is_bounded_inset": is_inset,
+                        "_from_proposal": from_prop,
                     }
+                    if f_anchor is not None:
+                        entry_pc["face_anchor"] = f_anchor
+                    plan["panel_crops"][pkey] = entry_pc
 
     for sub in raw.get("subjects") or []:
         if not isinstance(sub, dict):
             continue
         raw_sub_box = sub.get("box") if sub.get("box") is not None else sub.get("box_2d")
-        norm_sub_box = normalize_vision_box(raw_sub_box)
+        norm_sub_box, is_inset, f_anchor, _ = _resolve_spatial_box(sub, raw_sub_box)
         default_fx = (
-            round(norm_sub_box["x"] + norm_sub_box["w"] * 0.5, 3)
-            if norm_sub_box is not None
-            else 0.5
+            round(f_anchor["x"], 3)
+            if f_anchor is not None
+            else (
+                round(norm_sub_box["x"] + norm_sub_box["w"] * 0.5, 3)
+                if norm_sub_box is not None
+                else 0.5
+            )
         )
         default_fy = (
-            round(norm_sub_box["y"] + norm_sub_box["h"] * 0.5, 3)
-            if norm_sub_box is not None
-            else 0.5
+            round(f_anchor["y"], 3)
+            if f_anchor is not None
+            else (
+                round(norm_sub_box["y"] + norm_sub_box["h"] * 0.5, 3)
+                if norm_sub_box is not None
+                else 0.5
+            )
         )
         sub_entry: Dict[str, Any] = {
             "label": str(sub.get("label") or "subject")[:80],
             "focus_x": _clamp(sub.get("focus_x"), 0.0, 1.0, default_fx),
             "focus_y": _clamp(sub.get("focus_y"), 0.0, 1.0, default_fy),
+            "is_bounded_inset": is_inset,
         }
+        if f_anchor is not None:
+            sub_entry["face_anchor"] = f_anchor
         if norm_sub_box is not None:
             sub_entry["box"] = norm_sub_box
         plan["subjects"].append(sub_entry)
@@ -732,7 +813,7 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
                     else params
                 )
             )
-            norm_vc = normalize_vision_box(raw_box)
+            norm_vc, vc_is_inset, vc_anchor, _ = _resolve_spatial_box(params, raw_box)
             if norm_vc is not None:
                 cx, cy, cw, ch = norm_vc["x"], norm_vc["y"], norm_vc["w"], norm_vc["h"]
             else:
@@ -744,6 +825,10 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
             raw_end = params.get("end")
             fit_mode = "cover" if str(params.get("fit_mode") or params.get("fitMode") or "").lower() == "cover" else "contain"
             params = {"x": cx, "y": cy, "w": cw, "h": ch, "fit_mode": fit_mode}
+            if vc_is_inset:
+                params["is_bounded_inset"] = True
+            if vc_anchor is not None:
+                params["face_anchor"] = vc_anchor
             if raw_start is not None or raw_end is not None:
                 cs = _clamp(raw_start, 0.0, max(0.0, max_t - 0.3), 0.0)
                 ce = min(max_t, max(cs + 0.3, _clamp(raw_end, 0.0, max_t, min(max_t, cs + 3.5))))
@@ -752,7 +837,7 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
         elif action == "set_split_screen":
             def _norm_pane_crop(raw_c: Any, def_y: float) -> Dict[str, Any]:
                 if isinstance(raw_c, (list, tuple)) and len(raw_c) == 4:
-                    norm_arr = normalize_vision_box(raw_c)
+                    norm_arr, _, _, _ = _resolve_spatial_box(None, raw_c)
                     if norm_arr is not None:
                         return {**norm_arr, "fit_mode": "cover"}
                 rc = raw_c if isinstance(raw_c, dict) else {}
@@ -765,7 +850,7 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
                         else rc
                     )
                 )
-                norm_c = normalize_vision_box(raw_inner)
+                norm_c, _, _, _ = _resolve_spatial_box(rc, raw_inner)
                 if norm_c is not None:
                     px, py, pw, ph = norm_c["x"], norm_c["y"], norm_c["w"], norm_c["h"]
                 else:
@@ -867,7 +952,7 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
                         else rc
                     )
                 )
-                norm_tc = normalize_vision_box(raw_inner)
+                norm_tc, _, _, _ = _resolve_spatial_box(rc, raw_inner)
                 if norm_tc is not None:
                     cx, cy, cw, ch = norm_tc["x"], norm_tc["y"], norm_tc["w"], norm_tc["h"]
                 else:
@@ -1045,6 +1130,63 @@ def build_visual_planner_race_plan(
     return ordered, effective_hedge
 
 
+def _maybe_refine_tiny_box_with_zoom_patch(
+    box: Dict[str, float],
+    label: str,
+    rep_frame_rgb: Any,
+    gemini_key: str,
+) -> Optional[Dict[str, float]]:
+    """
+    Optional 2x zoomed patch refine for tiny arbitrary objects (w*h < 0.04) not
+    matched to a SoM proposal or persistent inset. Falls back cleanly on any error.
+    """
+    if rep_frame_rgb is None or not gemini_key:
+        return None
+    try:
+        fh, fw = rep_frame_rgb.shape[:2]
+        if fh < 64 or fw < 64:
+            return None
+        bx, by, bw, bh = float(box["x"]), float(box["y"]), float(box["w"]), float(box["h"])
+        if bw * bh >= 0.04:
+            return None
+        cx, cy = bx + bw * 0.5, by + bh * 0.5
+        pw = min(1.0, max(0.22, bw * 2.4))
+        ph = min(1.0, max(0.22, bh * 2.4))
+        px0 = max(0.0, min(1.0 - pw, cx - pw * 0.5))
+        py0 = max(0.0, min(1.0 - ph, cy - ph * 0.5))
+        ix0, iy0 = int(round(px0 * fw)), int(round(py0 * fh))
+        ix1, iy1 = min(fw, int(round((px0 + pw) * fw))), min(fh, int(round((py0 + ph) * fh)))
+        if ix1 - ix0 < 24 or iy1 - iy0 < 24:
+            return None
+        patch_rgb = rep_frame_rgb[iy0:iy1, ix0:ix1]
+        patch_jpg = encode_rgb_to_jpeg(patch_rgb, quality=88)
+        g_client = genai.Client(api_key=gemini_key, http_options=types.HttpOptions(timeout=15000))
+        model_id = (get_gemini_models_chain() or ["gemini-2.5-flash"])[0]
+        resp = g_client.models.generate_content(
+            model=model_id,
+            contents=[
+                types.Part.from_bytes(data=patch_jpg, mime_type="image/jpeg"),
+                f'Measure the tightest box_2d [ymin, xmin, ymax, xmax] (0..1000) enclosing "{label or "target object"}". Return JSON: {{"box_2d": [ymin, xmin, ymax, xmax]}}',
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+        )
+        parsed = _strip_json_dict(resp.text or "")
+        inner = normalize_vision_box(parsed.get("box_2d") if parsed.get("box_2d") is not None else parsed)
+        if inner is None:
+            return None
+        return {
+            "x": round(max(0.0, min(0.95, px0 + inner["x"] * pw)), 4),
+            "y": round(max(0.0, min(0.95, py0 + inner["y"] * ph)), 4),
+            "w": round(max(0.03, min(1.0, inner["w"] * pw)), 4),
+            "h": round(max(0.03, min(1.0, inner["h"] * ph)), 4),
+        }
+    except Exception:
+        return None
+
+
 def plan_visual_edits_with_gemini(
     prompt: str,
     project_state: ProjectState,
@@ -1136,6 +1278,24 @@ def plan_visual_edits_with_gemini(
     uploaded_file = None
 
     try:
+        cv_analysis: Optional[Dict[str, Any]] = None
+        som_jpeg: Optional[bytes] = None
+        som_proposals: List[Dict[str, Any]] = []
+        is_spatial_request = wants_crop or any(
+            k in prompt.lower()
+            for k in ("split", "crop", "circle", "arrow", "box", "highlight", "zoom")
+        )
+        if project_state.tracks.clips:
+            try:
+                cv_analysis = analyze_project_clip(
+                    project_state,
+                    downloads_dir,
+                    num_frames=16,
+                    include_audio=False,
+                )
+            except Exception:
+                cv_analysis = None
+
         with _CACHE_LOCK:
             cached_kf = _KEYFRAME_CACHE.get(kf_cache_key)
         keyframes: List[Tuple[float, bytes]] = []
@@ -1147,25 +1307,42 @@ def plan_visual_edits_with_gemini(
             total_tl_dur = cached_kf[2]
             print(f"[VisualPlanner] Reusing {len(keyframes)} cached keyframes", flush=True)
         else:
-            print("[VisualPlanner] Building timeline proxy & keyframes...", flush=True)
-            proxy_mp4, total_tl_dur = _build_timeline_proxy_video(
-                project_state,
-                source_mp4,
-                work_dir,
-                include_existing_crop=include_crop,
-                include_aspect_pad=include_aspect_pad,
-                high_res=deep_think,
-            )
-            if proxy_mp4 is None or total_tl_dur <= 0:
-                return None
             frame_budget = (
-                (12 if total_tl_dur <= 25.0 else 16)
+                (12 if total_timeline_duration(project_state.tracks.clips) <= 25.0 else 16)
                 if deep_think
-                else (6 if total_tl_dur <= 22.0 else 8)
+                else (6 if total_timeline_duration(project_state.tracks.clips) <= 22.0 else 8)
             )
-            keyframes = _extract_timeline_keyframes(
-                proxy_mp4, work_dir, total_tl_dur, max_frames=frame_budget
-            )
+            if not include_aspect_pad and not include_crop and project_state.tracks.clips:
+                try:
+                    raw_frames, _, _ = sample_timeline_frames_pyav(
+                        source_mp4,
+                        project_state.tracks.clips,
+                        num_frames=frame_budget,
+                        max_dim=960 if deep_think else 720,
+                    )
+                    if raw_frames:
+                        total_tl_dur = round(total_timeline_duration(project_state.tracks.clips), 3)
+                        keyframes = [
+                            (round(ts, 2), encode_rgb_to_jpeg(rgb, quality=85))
+                            for ts, rgb in raw_frames
+                        ]
+                except Exception:
+                    keyframes = []
+            if not keyframes:
+                print("[VisualPlanner] Building timeline proxy & keyframes...", flush=True)
+                proxy_mp4, total_tl_dur = _build_timeline_proxy_video(
+                    project_state,
+                    source_mp4,
+                    work_dir,
+                    include_existing_crop=include_crop,
+                    include_aspect_pad=include_aspect_pad,
+                    high_res=deep_think,
+                )
+                if proxy_mp4 is None or total_tl_dur <= 0:
+                    return None
+                keyframes = _extract_timeline_keyframes(
+                    proxy_mp4, work_dir, total_tl_dur, max_frames=frame_budget
+                )
             if keyframes:
                 with _CACHE_LOCK:
                     if len(_KEYFRAME_CACHE) >= 8:
@@ -1173,6 +1350,21 @@ def plan_visual_edits_with_gemini(
                         if oldest_kf is not None:
                             _KEYFRAME_CACHE.pop(oldest_kf, None)
                     _KEYFRAME_CACHE[kf_cache_key] = (now_ts, list(keyframes), total_tl_dur)
+
+        if (
+            is_spatial_request
+            and cv_analysis
+            and cv_analysis.get("available")
+            and cv_analysis.get("rep_frame_rgb") is not None
+        ):
+            try:
+                som_jpeg, som_proposals = render_som_annotated_frame(
+                    cv_analysis["rep_frame_rgb"],
+                    cv_analysis,
+                    target_max_dim=1080,
+                )
+            except Exception:
+                som_jpeg, som_proposals = None, []
 
         sfx_summary = build_live_sfx_catalog(sfx_assets)
 
@@ -1286,8 +1478,25 @@ def plan_visual_edits_with_gemini(
             if clip_notes_matches
             else ""
         )
+        som_summary_block = ""
+        if som_proposals:
+            compact_props = [
+                {
+                    "proposal_id": p["id"],
+                    "kind": p["kind"],
+                    "box_2d": p["box_2d"],
+                    "is_bounded_inset": p["is_bounded_inset"],
+                }
+                for p in som_proposals
+            ]
+            som_summary_block = (
+                "SET-OF-MARK SPATIAL PROPOSALS (shown on the annotated Set-of-Mark reference frame with [1], [2], ... and 0..1000 ruler):\n"
+                f"{json.dumps(compact_props)}\n"
+                "- You may pick `\"proposal_id\": <id>` directly on `panel_crops` / `subjects` / `set_video_crop` when a numbered box matches your target, OR measure native `box_2d: [ymin, xmin, ymax, xmax]` (0..1000) using the coordinate ruler.\n"
+            )
         prompt_context = (
             f"{director_block}"
+            f"{som_summary_block}"
             f"{clip_notes_block}"
             f"User Prompt: {prompt}\n"
             f"Target Aspect Ratio: {project_state.workspaceState.targetAspectRatio}\n"
@@ -1307,7 +1516,34 @@ def plan_visual_edits_with_gemini(
                 or raw_dict.get("scene_summary")
             ):
                 raise ValueError("Visual response lacked structured visual fields")
-            sanitized = _sanitize_visual_plan(raw_dict, total_tl_dur)
+            sanitized = _sanitize_visual_plan(
+                raw_dict,
+                total_tl_dur,
+                som_proposals=som_proposals,
+                cv_analysis=cv_analysis,
+            )
+            if has_gemini and cv_analysis and cv_analysis.get("rep_frame_rgb") is not None:
+                for pkey, pval in (sanitized.get("panel_crops") or {}).items():
+                    if (
+                        isinstance(pval, dict)
+                        and not pval.get("_from_proposal")
+                        and not pval.get("is_bounded_inset")
+                        and (float(pval.get("w", 1.0)) * float(pval.get("h", 1.0))) < 0.04
+                    ):
+                        refined = _maybe_refine_tiny_box_with_zoom_patch(
+                            pval,
+                            str(pval.get("label") or ""),
+                            cv_analysis["rep_frame_rgb"],
+                            gemini_key,
+                        )
+                        if refined is not None:
+                            pval.update(refined)
+                    if isinstance(pval, dict):
+                        pval.pop("_from_proposal", None)
+            else:
+                for pval in (sanitized.get("panel_crops") or {}).values():
+                    if isinstance(pval, dict):
+                        pval.pop("_from_proposal", None)
             return project_visual_plan_to_canvas(
                 sanitized,
                 project_state,
@@ -1319,6 +1555,9 @@ def plan_visual_edits_with_gemini(
             gemini_cands: List[Dict[str, Any]] = []
             if has_gemini:
                 gem_parts: List[Any] = []
+                if som_jpeg is not None:
+                    gem_parts.append("[Set-of-Mark Spatial Reference Frame with numbered proposals [1], [2], ... and 0..1000 coordinate ruler]")
+                    gem_parts.append(types.Part.from_bytes(data=som_jpeg, mime_type="image/jpeg"))
                 for ts, jpg_bytes in keyframes:
                     gem_parts.append(f"[Frame at Timeline TL={ts:.2f}s]")
                     gem_parts.append(types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"))
@@ -1342,7 +1581,12 @@ def plan_visual_edits_with_gemini(
 
             nvidia_cands: List[Dict[str, Any]] = []
             if has_nvidia:
-                nv_content = build_nvidia_vision_user_content(prompt_context, keyframes)
+                nv_frames = (
+                    [(cv_analysis.get("rep_frame_ts", 0.0) if cv_analysis else 0.0, som_jpeg)] + keyframes
+                    if som_jpeg is not None
+                    else keyframes
+                )
+                nv_content = build_nvidia_vision_user_content(prompt_context, nv_frames)
                 nv_messages = [
                     {"role": "system", "content": planner_instruction},
                     {"role": "user", "content": nv_content},

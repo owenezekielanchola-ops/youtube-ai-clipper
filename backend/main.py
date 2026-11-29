@@ -4,6 +4,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
+import time
 from typing import Any, Dict, List, Optional, Set
 import uuid
 
@@ -124,9 +127,34 @@ def _disable_windows_quick_edit() -> None:
         pass
 
 
+def _cleanup_stale_temp_dirs(max_age_sec: float = 3600.0) -> int:
+    """Removes stale ClipForge temporary directories older than 1 hour from tempfile.gettempdir()."""
+    prefixes = ("visplan_", "critic_", "qa_sheet_", "clipforge_av_")
+    tmp_root = Path(tempfile.gettempdir())
+    now_ts = time.time()
+    removed = 0
+    try:
+        for entry in tmp_root.iterdir():
+            if not entry.is_dir():
+                continue
+            if not entry.name.startswith(prefixes):
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+                if (now_ts - mtime) > max_age_sec:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed += 1
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return removed
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     _disable_windows_quick_edit()
+    cleanup_task = asyncio.create_task(asyncio.to_thread(_cleanup_stale_temp_dirs))
     init_task = asyncio.create_task(asyncio.to_thread(get_registry_state, False))
     refresh_task = asyncio.create_task(_periodic_model_refresh_loop())
     try:
@@ -134,7 +162,8 @@ async def lifespan(_app: FastAPI):
     finally:
         refresh_task.cancel()
         init_task.cancel()
-        for task in (refresh_task, init_task):
+        cleanup_task.cancel()
+        for task in (refresh_task, init_task, cleanup_task):
             try:
                 await task
             except asyncio.CancelledError:

@@ -23,6 +23,8 @@ workspace_data/**/*.vtt
 workspace_data/**/*.json
 workspace_data/**/_tmp_*/
 workspace_data/.bin/
+workspace_data/models/*
+!workspace_data/models/.gitkeep
 !workspace_data/sfx/*.mp3
 !workspace_data/sfx/library.json
 workspace_data/sfx/tts_*.mp3
