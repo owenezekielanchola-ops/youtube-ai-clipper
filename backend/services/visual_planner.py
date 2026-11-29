@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import av
 from google import genai
 from google.genai import types
 
@@ -21,9 +22,13 @@ from services.canvas_geometry import (
     is_overlapping_split_layout,
     normalize_vision_box,
     project_source_points_to_canvas,
+    project_subject_crop_to_panel,
+    resolve_canvas_dimensions,
 )
 from services.cv_grounding import (
+    _detect_faces_on_frame,
     analyze_project_clip,
+    decode_timeline_frame_pyav,
     encode_rgb_to_jpeg,
     render_som_annotated_frame,
     sample_timeline_frames_pyav,
@@ -507,15 +512,26 @@ def _sanitize_visual_plan(
         "subjects": [],
         "panel_crops": {},
         "detected_moments": [],
+        "situational_moments": [],
         "planned_steps": [],
         "recommended_sfx_moods": [],
     }
     if cv_analysis and cv_analysis.get("available"):
+        audio_20hz = cv_analysis.get("audio_20hz") or {}
         plan["cv_grounding"] = {
             "insets": [dict(i) for i in (cv_analysis.get("insets") or [])],
             "faces": [dict(f) for f in (cv_analysis.get("faces") or [])],
             "motion_saliency": cv_analysis.get("motion_saliency") or {},
             "shot_cuts": list(cv_analysis.get("shot_cuts") or []),
+            "candidate_event_peaks": list(cv_analysis.get("candidate_event_peaks") or []),
+            "audio_20hz": {
+                "hz": audio_20hz.get("hz", 20),
+                "duration_tl": audio_20hz.get("duration_tl", 0.0),
+                "peak_times_tl": list(audio_20hz.get("peak_times_tl") or []),
+                "jump_times_tl": list(audio_20hz.get("jump_times_tl") or []),
+                "silence_to_spike_times_tl": list(audio_20hz.get("silence_to_spike_times_tl") or []),
+                "audio_events": list(audio_20hz.get("audio_events") or []),
+            } if audio_20hz else {},
         }
 
     prop_by_id: Dict[int, Dict[str, Any]] = {}
@@ -637,7 +653,7 @@ def _sanitize_visual_plan(
             sub_entry["box"] = norm_sub_box
         plan["subjects"].append(sub_entry)
 
-    valid_mtypes = {"hook", "funny", "reaction", "action", "buildup", "punchline", "highlight"}
+    valid_mtypes = {"hook", "funny", "reaction", "action", "buildup", "punchline", "highlight", "shocking", "fail", "win", "awkward"}
     for mom in raw.get("detected_moments") or []:
         if not isinstance(mom, dict):
             continue
@@ -646,15 +662,57 @@ def _sanitize_visual_plan(
         mtype = str(mom.get("moment_type") or "highlight").strip().lower()
         if mtype not in valid_mtypes:
             mtype = "highlight"
-        plan["detected_moments"].append(
-            {
-                "start": ms,
-                "end": me,
-                "moment_type": mtype,
-                "description": str(mom.get("description") or mom.get("what_they_are_doing") or "")[:240],
-                "target_subject": str(mom.get("target_subject") or "")[:80],
-            }
-        )
+        entry_m: Dict[str, Any] = {
+            "start": ms,
+            "end": me,
+            "moment_type": mtype,
+            "description": str(mom.get("description") or mom.get("evidence_summary") or mom.get("what_they_are_doing") or "")[:240],
+            "target_subject": str(mom.get("target_subject") or mom.get("target_description") or "")[:80],
+        }
+        if mom.get("trigger_matched"):
+            entry_m["trigger_matched"] = str(mom.get("trigger_matched"))[:160]
+        if mom.get("evidence_summary"):
+            entry_m["evidence_summary"] = str(mom.get("evidence_summary"))[:240]
+        if mom.get("confidence") is not None:
+            entry_m["confidence"] = round(_clamp(mom.get("confidence"), 0.0, 1.0, 0.8), 3)
+        plan["detected_moments"].append(entry_m)
+
+    for sm in raw.get("situational_moments") or []:
+        if not isinstance(sm, dict):
+            continue
+        ms = _clamp(sm.get("start"), 0.0, max(0.0, max_t - 0.3), 0.0)
+        me = min(max_t, max(ms + 0.3, _clamp(sm.get("end"), 0.0, max_t, min(max_t, ms + 2.5))))
+        mtype = str(sm.get("moment_type") or "highlight").strip().lower()
+        if mtype not in valid_mtypes:
+            mtype = "highlight"
+        peak_t = _clamp(sm.get("peak_timestamp"), ms, me, round((ms + me) * 0.5, 2))
+        sm_entry: Dict[str, Any] = {
+            "start": round(ms, 2),
+            "end": round(me, 2),
+            "peak_timestamp": round(peak_t, 2),
+            "trigger_matched": str(sm.get("trigger_matched") or "")[:160],
+            "target_description": str(sm.get("target_description") or sm.get("target_subject") or "")[:120],
+            "moment_type": mtype,
+            "action": str(sm.get("action") or "timed_crop").strip().lower()[:40],
+            "evidence_summary": str(sm.get("evidence_summary") or sm.get("description") or "")[:240],
+            "confidence": round(_clamp(sm.get("confidence"), 0.0, 1.0, 0.85), 3),
+        }
+        plan["situational_moments"].append(sm_entry)
+
+    if plan["situational_moments"] and not plan["detected_moments"]:
+        for sm in plan["situational_moments"]:
+            plan["detected_moments"].append(
+                {
+                    "start": sm["start"],
+                    "end": sm["end"],
+                    "moment_type": sm["moment_type"],
+                    "description": sm["evidence_summary"] or sm["trigger_matched"],
+                    "target_subject": sm["target_description"][:80],
+                    "trigger_matched": sm["trigger_matched"],
+                    "evidence_summary": sm["evidence_summary"],
+                    "confidence": sm["confidence"],
+                }
+            )
 
     allowed_actions = {
         "add_caption",
@@ -1187,6 +1245,697 @@ def _maybe_refine_tiny_box_with_zoom_patch(
         return None
 
 
+def _is_situational_visual_prompt(
+    prompt: str, director_brief: Optional[Dict[str, Any]] = None
+) -> bool:
+    """
+    True when the prompt involves situational/moment-driven detection (funny, shocking,
+    awkward, fails, wins, reactions, IF/WHEN conditional triggers, or notable visual/audio events).
+    """
+    if director_brief and (director_brief.get("situational_triggers") or []):
+        return True
+    low = f" {(prompt or '').lower().strip()} "
+    if not low.strip():
+        return False
+    if re.search(
+        r"\b(?:if|when|whenever|every\s+time|each\s+time)\b.{3,120}?\b(?:crop|zoom|focus|slow|sfx|sound|mute|duck|draw|arrow|circle|caption|react|happen|occur|laugh|scream|fall|fail|win|shock|awkward|surpris)",
+        low,
+    ):
+        return True
+    return bool(
+        re.search(
+            r"\b(?:something\s+(?:funny|shocking|awkward|unexpected|crazy|wild|notable)|"
+            r"funny\s+(?:part|moment|moments)|funniest\s+moment|shocking\s+moment|"
+            r"awkward\s+moment|fail\s+moment|reaction\s+moment|whenever\s+\w+|"
+            r"during\s+(?:the\s+)?reactions?|when\s+(?:he|she|they|someone|it)\s+(?:reacts?|laughs?|screams?|falls?|fails?|wins?|gasps?|cries))\b",
+            low,
+        )
+    )
+
+
+def _build_atempo_chain(speed: float) -> str:
+    """Builds a valid FFmpeg atempo filter chain for speeds in [0.25, 4.0]."""
+    spd = max(0.25, min(4.0, float(speed or 1.0)))
+    if abs(spd - 1.0) <= 0.01:
+        return ""
+    parts: List[str] = []
+    rem = spd
+    while rem > 2.0 + 1e-4:
+        parts.append("atempo=2.0")
+        rem /= 2.0
+    while rem < 0.5 - 1e-4:
+        parts.append("atempo=0.5")
+        rem /= 0.5
+    parts.append(f"atempo={rem:.4f}")
+    return ",".join(parts)
+
+
+def _probe_has_audio_stream(source_mp4: Path) -> bool:
+    try:
+        with av.open(str(source_mp4)) as container:
+            return any(s.type == "audio" for s in container.streams)
+    except Exception:
+        return False
+
+
+def _build_situational_av_proxy_video(
+    project_state: ProjectState,
+    source_mp4: Path,
+    work_dir: Path,
+    fps: float = 2.0,
+    crf: int = 32,
+    max_width: int = 640,
+    max_height: int = 420,
+    max_target_bytes: int = 6 * 1024 * 1024,
+) -> Tuple[Optional[Path], float, bool]:
+    """
+    Renders a compact A/V proxy MP4 of the active timeline (360p/420p, 2fps, crf=32,
+    24kbps mono AAC audio) inside `work_dir`, strictly keeping size low (< ~6 MB).
+    Returns (proxy_path, total_tl_dur, has_audio).
+    """
+    clips = list(project_state.tracks.clips or [])
+    if not clips or not source_mp4.is_file():
+        return None, 0.0, False
+
+    ffmpeg_bin = _find_ffmpeg()
+    has_audio = _probe_has_audio_stream(source_mp4)
+    total_tl_dur = sum(max(0.1, float(c.duration)) for c in clips)
+
+    def _encode_pass(p_fps: float, p_crf: int, mw: int, mh: int, tag: str) -> Optional[Path]:
+        scale_vf = (
+            f"scale={mw}:{mh}:force_original_aspect_ratio=decrease:"
+            "force_divisible_by=2:flags=fast_bilinear"
+        )
+        seg_paths: List[Path] = []
+        for idx, clip in enumerate(clips):
+            seg_out = work_dir / f"av_seg_{tag}_{idx:03d}.mp4"
+            clip_speed = max(0.25, min(4.0, float(getattr(clip, "speed", 1.0) or 1.0)))
+            raw_span = max(0.1, float(clip.sourceEnd) - float(clip.sourceStart))
+            vf = (
+                f"setpts=PTS/{clip_speed:.6f},"
+                f"fps={p_fps:.2f},"
+                f"{scale_vf},"
+                "setsar=1"
+            )
+            cmd: List[str] = [
+                ffmpeg_bin,
+                "-nostdin",
+                "-y",
+                "-ss",
+                f"{float(clip.sourceStart):.3f}",
+                "-t",
+                f"{raw_span:.3f}",
+                "-i",
+                source_mp4.resolve().as_posix(),
+                "-vf",
+                vf,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                str(p_crf),
+                "-pix_fmt",
+                "yuv420p",
+            ]
+            if has_audio:
+                atempo_f = _build_atempo_chain(clip_speed)
+                if atempo_f:
+                    cmd.extend(["-af", atempo_f])
+                cmd.extend(["-c:a", "aac", "-b:a", "24k", "-ac", "1", "-ar", "16000"])
+            else:
+                cmd.append("-an")
+            cmd.extend(["-movflags", "+faststart", seg_out.as_posix()])
+
+            res = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            if res.returncode != 0 or not seg_out.is_file():
+                return None
+            seg_paths.append(seg_out)
+
+        out_proxy = work_dir / f"situational_av_{tag}.mp4"
+        if len(seg_paths) == 1:
+            shutil.copy2(seg_paths[0], out_proxy)
+            return out_proxy
+
+        concat_list = work_dir / f"av_concat_{tag}.txt"
+        concat_list.write_text(
+            "\n".join(f"file '{p.name}'" for p in seg_paths) + "\n", encoding="utf-8"
+        )
+        c_res = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-nostdin",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                concat_list.name,
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                out_proxy.as_posix(),
+            ],
+            cwd=str(work_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        if c_res.returncode != 0 or not out_proxy.is_file():
+            return None
+        return out_proxy
+
+    proxy_path = _encode_pass(fps, crf, max_width, max_height, "p1")
+    if proxy_path is None:
+        return None, round(total_tl_dur, 3), has_audio
+
+    if proxy_path.stat().st_size > max_target_bytes:
+        compact_path = _encode_pass(min(fps, 1.5), max(crf, 36), 480, 360, "p2")
+        if compact_path is not None and compact_path.stat().st_size < proxy_path.stat().st_size:
+            proxy_path = compact_path
+
+    return proxy_path, round(total_tl_dur, 3), has_audio
+
+
+def _clamp_timestamp_to_shot(
+    ts: float,
+    win_start: float,
+    win_end: float,
+    shot_cuts: List[float],
+    total_dur: float,
+) -> float:
+    """Clamps a peak timestamp strictly inside the shot segment containing the window midpoint."""
+    dur = max(0.5, float(total_dur))
+    mid = max(0.0, min(dur, (float(win_start) + float(win_end)) * 0.5))
+    bounds = [0.0] + sorted(c for c in (shot_cuts or []) if 0.05 < float(c) < dur - 0.05) + [dur]
+    shot_lo, shot_hi = 0.0, dur
+    for i in range(len(bounds) - 1):
+        if bounds[i] - 1e-4 <= mid <= bounds[i + 1] + 1e-4:
+            shot_lo, shot_hi = float(bounds[i]), float(bounds[i + 1])
+            break
+    if (shot_hi - shot_lo) <= 0.2:
+        return round((shot_lo + shot_hi) * 0.5, 3)
+    lo_safe = shot_lo + 0.08
+    hi_safe = shot_hi - 0.08
+    return round(max(lo_safe, min(hi_safe, float(ts))), 3)
+
+
+def _snap_window_to_shot_boundaries(
+    start: float,
+    end: float,
+    shot_cuts: List[float],
+    total_dur: float,
+    tol: float = 0.25,
+) -> Tuple[float, float]:
+    """Snaps situational window boundaries cleanly to nearby shot cuts (+-0.25s)."""
+    dur = max(0.5, float(total_dur))
+    s = max(0.0, min(dur - 0.4, float(start)))
+    e = max(s + 0.4, min(dur, float(end)))
+    for ct in shot_cuts or []:
+        c_val = float(ct)
+        if abs(s - c_val) <= tol and c_val <= e - 0.4:
+            s = c_val
+        if abs(e - c_val) <= tol and c_val >= s + 0.4:
+            e = c_val
+    return round(s, 2), round(min(dur, max(s + 0.4, e)), 2)
+
+
+def _ground_moment_spatial_target(
+    target_desc: str,
+    hi_frame: np.ndarray,
+    cv_analysis: Optional[Dict[str, Any]],
+    gemini_key: str,
+    aspect_ratio: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Pass 2 high-res spatial grounding on a decoded 720p-1080p frame:
+    runs local face/inset SoM + Gemini native box_2d + snap_box_to_local_features +
+    optional 2x tiny-box refine + project_subject_crop_to_panel.
+    """
+    if hi_frame is None or hi_frame.size == 0:
+        return None
+    fh, fw = hi_frame.shape[:2]
+    local_faces_raw = _detect_faces_on_frame(hi_frame)
+    local_faces: List[Dict[str, Any]] = []
+    for lf in local_faces_raw:
+        bx, by, bw, bh = float(lf["x"]), float(lf["y"]), float(lf["w"]), float(lf["h"])
+        headroom = max(0.02, bh * 0.35)
+        uy0 = max(0.0, by - headroom)
+        uy1 = min(1.0, by + bh * 1.9)
+        ux0 = max(0.0, bx - max(0.03, bw * 0.65))
+        ux1 = min(1.0, bx + bw + max(0.03, bw * 0.65))
+        local_faces.append(
+            {
+                "box": {"x": bx, "y": by, "w": bw, "h": bh},
+                "upper_body_box": {"x": ux0, "y": uy0, "w": max(0.05, ux1 - ux0), "h": max(0.05, uy1 - uy0)},
+                "kind": "scene_person",
+                "persistence": 1.0,
+                "forehead_y": max(0.0, by - bh * 0.12),
+                "face_anchor": {"x": round(bx + bw * 0.5, 4), "y": round(by + bh * 0.35, 4)},
+            }
+        )
+
+    frame_cv = {
+        "insets": list((cv_analysis or {}).get("insets") or []),
+        "faces": local_faces or list((cv_analysis or {}).get("faces") or []),
+        "motion_saliency": (cv_analysis or {}).get("motion_saliency") or {},
+    }
+    som_jpg: Optional[bytes] = None
+    som_props: List[Dict[str, Any]] = []
+    try:
+        som_jpg, som_props = render_som_annotated_frame(hi_frame, frame_cv, target_max_dim=1080)
+    except Exception:
+        som_jpg, som_props = None, []
+
+    raw_box: Optional[Dict[str, float]] = None
+    is_inset = False
+    face_anchor: Optional[Dict[str, float]] = None
+    from_prop = False
+
+    if gemini_key:
+        try:
+            frame_jpg = som_jpg if som_jpg is not None else encode_rgb_to_jpeg(hi_frame, quality=88)
+            props_hint = (
+                f"Numbered proposals on frame: {json.dumps([{'proposal_id': p['id'], 'kind': p['kind'], 'box_2d': p['box_2d']} for p in som_props])}\n"
+                if som_props
+                else ""
+            )
+            q_prompt = (
+                f"{props_hint}"
+                f'Locate the tightest bounding box for: "{target_desc or "main reacting person/subject"}".\n'
+                'Return VALID JSON ONLY: {"proposal_id": <int or null>, "box_2d": [ymin, xmin, ymax, xmax]} (0..1000 integers).'
+            )
+            g_client = genai.Client(api_key=gemini_key, http_options=types.HttpOptions(timeout=20000))
+            for gm in get_gemini_models_chain()[:2]:
+                try:
+                    resp = g_client.models.generate_content(
+                        model=gm,
+                        contents=[
+                            types.Part.from_bytes(data=frame_jpg, mime_type="image/jpeg"),
+                            q_prompt,
+                        ],
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            temperature=0.1,
+                        ),
+                    )
+                    parsed = _strip_json_dict(resp.text or "")
+                    pid_val = parsed.get("proposal_id")
+                    if pid_val is not None:
+                        try:
+                            pid_int = int(pid_val)
+                            matched_p = next((p for p in som_props if int(p["id"]) == pid_int), None)
+                            if matched_p is not None:
+                                raw_box = dict(matched_p["box"])
+                                is_inset = bool(matched_p.get("is_bounded_inset"))
+                                face_anchor = matched_p.get("face_anchor")
+                                from_prop = True
+                                break
+                        except (TypeError, ValueError):
+                            pass
+                    cand_b = normalize_vision_box(
+                        parsed.get("box_2d") if parsed.get("box_2d") is not None else parsed.get("box")
+                    )
+                    if cand_b is not None:
+                        snapped = snap_box_to_local_features(cand_b, frame_cv, frame_rgb=hi_frame)
+                        raw_box = snapped["box"]
+                        is_inset = bool(snapped.get("is_bounded_inset"))
+                        face_anchor = snapped.get("face_anchor")
+                        break
+                except Exception as exc:
+                    report_model_failure("gemini", gm, exc)
+                    continue
+        except Exception:
+            pass
+
+    if raw_box is None:
+        # Local CV fallback on the decoded high-res frame
+        if frame_cv["insets"] and any(
+            k in (target_desc or "").lower() for k in ("facecam", "webcam", "cam", "inset", "streamer", "creator", "face")
+        ):
+            ins0 = frame_cv["insets"][0]
+            raw_box = {"x": float(ins0["x"]), "y": float(ins0["y"]), "w": float(ins0["w"]), "h": float(ins0["h"])}
+            is_inset = True
+            face_anchor = ins0.get("face_anchor")
+        elif frame_cv["faces"]:
+            ft0 = frame_cv["faces"][0]
+            raw_box = dict(ft0.get("upper_body_box") or ft0.get("box"))
+            is_inset = ft0.get("kind") == "inset_facecam"
+            face_anchor = ft0.get("face_anchor")
+        elif som_props:
+            raw_box = dict(som_props[0]["box"])
+            is_inset = bool(som_props[0].get("is_bounded_inset"))
+            face_anchor = som_props[0].get("face_anchor")
+
+    if raw_box is None:
+        return None
+
+    if (
+        not from_prop
+        and not is_inset
+        and gemini_key
+        and (float(raw_box.get("w", 1.0)) * float(raw_box.get("h", 1.0))) < 0.04
+    ):
+        refined = _maybe_refine_tiny_box_with_zoom_patch(raw_box, target_desc, hi_frame, gemini_key)
+        if refined is not None:
+            raw_box = refined
+
+    out_w, out_h = resolve_canvas_dimensions(aspect_ratio)
+    src_w = int((cv_analysis or {}).get("src_width") or fw)
+    src_h = int((cv_analysis or {}).get("src_height") or fh)
+    ax = face_anchor.get("x") if isinstance(face_anchor, dict) else None
+    ay = face_anchor.get("y") if isinstance(face_anchor, dict) else None
+    proj = project_subject_crop_to_panel(
+        raw_box,
+        src_w,
+        src_h,
+        out_w,
+        out_h,
+        padding=0.0 if is_inset else 0.04,
+        inscribe_inside_box=is_inset,
+        anchor_x=ax,
+        anchor_y=ay,
+    )
+    return {
+        "raw_box": raw_box,
+        "projected_crop": {**proj, "fit_mode": "cover"},
+        "is_bounded_inset": is_inset,
+        "face_anchor": face_anchor,
+    }
+
+
+def _run_situational_av_pass1_and_pass2(
+    prompt: str,
+    project_state: ProjectState,
+    transcript_tl_text: str,
+    source_mp4: Path,
+    downloads_dir: Path,
+    sfx_assets: Optional[List[SfxAsset]],
+    director_brief: Optional[Dict[str, Any]],
+    cv_analysis: Optional[Dict[str, Any]],
+    gemini_key: str,
+    include_aspect_pad: bool,
+) -> Optional[Tuple[Dict[str, Any], str]]:
+    """
+    Two-stage Coarse-to-Fine Situational Grounding:
+    - Pass 1: Compact <=6MB A/V proxy MP4 sent inline with VideoMetadata(fps=...) +
+      transcript + candidate_event_peaks -> grounded situational_moments[].
+    - Pass 2: Per-moment high-res frame decode (clamped inside shot boundaries) ->
+      SoM + native box_2d + local CV snap + project_subject_crop_to_panel.
+    """
+    if not gemini_key or not project_state.tracks.clips or not source_mp4.is_file():
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="clipforge_av_") as av_tmp:
+        av_dir = Path(av_tmp)
+        proxy_mp4, total_tl_dur, has_audio = _build_situational_av_proxy_video(
+            project_state, source_mp4, av_dir
+        )
+        if proxy_mp4 is None or not proxy_mp4.is_file() or total_tl_dur <= 0:
+            return None
+        proxy_size = proxy_mp4.stat().st_size
+        if proxy_size > 18 * 1024 * 1024:
+            print(
+                f"[VisualPlanner] Situational A/V proxy {proxy_size / (1024 * 1024):.1f}MB > 18MB; falling back to keyframes",
+                flush=True,
+            )
+            return None
+        proxy_bytes = proxy_mp4.read_bytes()
+
+    video_fps = 2.0 if total_tl_dur <= 30.0 else (1.5 if total_tl_dur <= 90.0 else 1.0)
+    cand_peaks = list((cv_analysis or {}).get("candidate_event_peaks") or [])
+    shot_cuts = list((cv_analysis or {}).get("shot_cuts") or [])
+    sfx_summary = build_live_sfx_catalog(sfx_assets)
+    triggers = list((director_brief or {}).get("situational_triggers") or [])
+
+    pass1_instruction = (
+        "You are Pass 1 (Audio+Video Situational Event Detector) for an AI video editor.\n"
+        f"Watch AND listen to the attached MP4 (timeline 0.00s to {total_tl_dur:.2f}s in 1:1 Timeline Seconds).\n"
+        "You are given grounded multi-signal timing hints (`candidate_event_peaks` from 20Hz audio spikes, "
+        "MediaPipe facial blendshape expression deltas, visual motion spikes, and shot cuts) plus the Whisper transcript.\n"
+        "- Detect ALL genuine moments matching the user's situational trigger(s) or requested moment type.\n"
+        "- STRICT SKIP RULE: If the user gave a conditional rule ('IF X happens -> do Y') and X genuinely does NOT happen "
+        "anywhere in the video or audio, return `\"situational_moments\": []` and ZERO matching `planned_steps`!\n"
+        "- For every genuine match, output an entry in `situational_moments` with accurate Timeline Seconds (`start`, `end`, `peak_timestamp`), "
+        "`trigger_matched`, `target_description` (exact person/object/region to focus on if visual), `moment_type`, `action`, "
+        "`evidence_summary` (concrete audio/visual observation), and `confidence` (0.0..1.0).\n"
+        "- If the user asks for SFX, pick fitting `asset_id` entries from `Available Uploaded SFX Library` (>=1.8s apart).\n"
+        "- Output VALID JSON ONLY:\n"
+        "{\n"
+        '  "scene_summary": "...",\n'
+        '  "situational_moments": [\n'
+        '    {"start": 4.2, "end": 6.8, "peak_timestamp": 5.1, "trigger_matched": "...", "target_description": "...", '
+        '"moment_type": "reaction"|"funny"|"shocking"|"awkward"|"fail"|"win"|"action"|"highlight", '
+        '"action": "timed_crop"|"zoom"|"slow_mo"|"sfx"|"mute"|"duck"|"caption"|"drawing", '
+        '"evidence_summary": "...", "confidence": 0.92}\n'
+        "  ],\n"
+        '  "subjects": [{"label": "...", "focus_x": 0.5, "focus_y": 0.5, "box_2d": [100, 100, 900, 900]}],\n'
+        '  "planned_steps": [],\n'
+        '  "recommended_sfx_moods": []\n'
+        "}"
+    )
+
+    pass1_prompt = (
+        f"User Prompt: {prompt}\n"
+        f"Stage 0 Situational Triggers: {json.dumps(triggers)}\n"
+        f"Target Aspect Ratio: {project_state.workspaceState.targetAspectRatio}\n"
+        f"Total Timeline Duration: {total_tl_dur:.2f}s | Proxy Has Audio: {has_audio}\n"
+        f"Grounded Candidate Event Peaks (TL sec): {json.dumps(cand_peaks)}\n"
+        f"Available Uploaded SFX Library: {json.dumps(sfx_summary)}\n"
+        f"Timeline Transcript (TL sec):\n{transcript_tl_text[:3500]}\n"
+    )
+
+    video_part = types.Part(
+        inline_data=types.Blob(data=proxy_bytes, mime_type="video/mp4"),
+        video_metadata=types.VideoMetadata(fps=video_fps),
+    )
+
+    raw_dict: Optional[Dict[str, Any]] = None
+    used_model = ""
+    for g_model in get_gemini_models_chain()[:2]:
+        try:
+            g_client = genai.Client(api_key=gemini_key, http_options=types.HttpOptions(timeout=55000))
+            resp = g_client.models.generate_content(
+                model=g_model,
+                contents=[video_part, pass1_prompt],
+                config=types.GenerateContentConfig(
+                    system_instruction=pass1_instruction,
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+            )
+            parsed = _strip_json_dict(resp.text or "")
+            if parsed and ("situational_moments" in parsed or "detected_moments" in parsed or "scene_summary" in parsed):
+                raw_dict = parsed
+                used_model = g_model
+                break
+        except Exception as exc:
+            report_model_failure("gemini", g_model, exc)
+            continue
+
+    if raw_dict is None:
+        return None
+
+    sanitized = _sanitize_visual_plan(
+        raw_dict,
+        total_tl_dur,
+        cv_analysis=cv_analysis,
+    )
+    sanitized["situational_pass1_ran"] = True
+
+    # Pass 2: Snap boundaries to shot cuts & high-res per-moment spatial grounding
+    clips = list(project_state.tracks.clips or [])
+    aspect_ratio = project_state.workspaceState.targetAspectRatio
+    sit_moments = list(sanitized.get("situational_moments") or [])
+    timed_crop_entries: List[Dict[str, Any]] = []
+    synthesized_steps: List[Dict[str, Any]] = []
+
+    prompt_low = prompt.lower()
+    wants_crop_prompt = ("crop" in prompt_low) or ("focus" in prompt_low) or any(
+        str(t.get("action") or "").lower() in {"timed_crop", "crop", "focus"} for t in triggers
+    )
+
+    for sm in sit_moments:
+        s_snap, e_snap = _snap_window_to_shot_boundaries(
+            sm["start"], sm["end"], shot_cuts, total_tl_dur, tol=0.25
+        )
+        sm["start"] = s_snap
+        sm["end"] = e_snap
+        peak_ts = _clamp_timestamp_to_shot(
+            sm.get("peak_timestamp") or (s_snap + e_snap) * 0.5,
+            s_snap,
+            e_snap,
+            shot_cuts,
+            total_tl_dur,
+        )
+        sm["peak_timestamp"] = peak_ts
+        act = str(sm.get("action") or "").lower()
+        target_desc = str(sm.get("target_description") or "").strip()
+
+        if act in {"timed_crop", "crop", "zoom", "drawing"} or (wants_crop_prompt and target_desc):
+            hi_frame = decode_timeline_frame_pyav(source_mp4, clips, peak_ts, max_dim=1080)
+            grounded = (
+                _ground_moment_spatial_target(
+                    target_desc, hi_frame, cv_analysis, gemini_key, aspect_ratio
+                )
+                if hi_frame is not None
+                else None
+            )
+            if grounded is not None:
+                proj_c = grounded["projected_crop"]
+                raw_b = grounded["raw_box"]
+                sm["target_box"] = proj_c
+                if not any(
+                    str(s.get("label") or "").lower() == (target_desc or "subject").lower()
+                    for s in sanitized["subjects"]
+                ):
+                    sanitized["subjects"].append(
+                        {
+                            "label": (target_desc or "reaction subject")[:80],
+                            "focus_x": round(raw_b["x"] + raw_b["w"] * 0.5, 3),
+                            "focus_y": round(raw_b["y"] + raw_b["h"] * 0.5, 3),
+                            "box": raw_b,
+                            "is_bounded_inset": grounded["is_bounded_inset"],
+                            **(
+                                {"face_anchor": grounded["face_anchor"]}
+                                if grounded.get("face_anchor")
+                                else {}
+                            ),
+                        }
+                    )
+                if act in {"timed_crop", "crop"} or (wants_crop_prompt and act != "zoom" and act != "drawing"):
+                    timed_crop_entries.append(
+                        {
+                            **proj_c,
+                            "start": s_snap,
+                            "end": e_snap,
+                            "trigger_matched": sm.get("trigger_matched") or "",
+                            "evidence_summary": sm.get("evidence_summary") or "",
+                        }
+                    )
+                elif act == "zoom":
+                    synthesized_steps.append(
+                        {
+                            "action": "add_zoom_effect",
+                            "reason": sm.get("evidence_summary") or sm.get("trigger_matched") or "Situational zoom",
+                            "params": {
+                                "start": s_snap,
+                                "end": e_snap,
+                                "kind": "punch_in",
+                                "start_scale": 1.0,
+                                "end_scale": 1.65,
+                                "focus_x": round(raw_b["x"] + raw_b["w"] * 0.5, 3),
+                                "focus_y": round(raw_b["y"] + raw_b["h"] * 0.5, 3),
+                                "easing": "instant",
+                            },
+                        }
+                    )
+        elif act == "slow_mo":
+            if s_snap >= 1.5 or re.search(r"\b(?:start|beginning|intro)\b", prompt_low):
+                synthesized_steps.append(
+                    {
+                        "action": "set_clip_speed",
+                        "reason": sm.get("evidence_summary") or "Situational slow-mo",
+                        "params": {
+                            "start_time": s_snap,
+                            "end_time": round(min(total_tl_dur, max(s_snap + 0.6, min(s_snap + 1.6, e_snap))), 2),
+                            "speed": 0.5,
+                        },
+                    }
+                )
+        elif act == "sfx" and sfx_assets:
+            best_sfx = find_best_matching_sfx(
+                sfx_assets, f"{sm.get('moment_type', '')} {sm.get('evidence_summary', '')}"
+            )
+            if best_sfx is not None:
+                synthesized_steps.append(
+                    {
+                        "action": "add_sfx_clip",
+                        "reason": sm.get("evidence_summary") or "Situational SFX",
+                        "params": {
+                            "start": peak_ts,
+                            "asset_id": best_sfx.id,
+                            "sfx_name": best_sfx.name,
+                            "volume": 0.85,
+                        },
+                    }
+                )
+
+    # Sort & ensure non-overlapping timed_crop_entries
+    if timed_crop_entries:
+        timed_crop_entries.sort(key=lambda c: float(c["start"]))
+        non_ov: List[Dict[str, Any]] = []
+        prev_end: Optional[float] = None
+        for cr in timed_crop_entries:
+            cs, ce = float(cr["start"]), float(cr["end"])
+            if prev_end is not None and cs < prev_end - 1e-4:
+                if ce <= prev_end + 0.35:
+                    continue
+                cs = round(prev_end, 2)
+            cr["start"] = round(cs, 2)
+            cr["end"] = round(max(cs + 0.4, ce), 2)
+            non_ov.append(cr)
+            prev_end = cr["end"]
+        if non_ov:
+            # Replace any coarse Pass 1 crop steps with Pass 2 spatially grounded crops
+            sanitized["planned_steps"] = [
+                st
+                for st in sanitized["planned_steps"]
+                if st.get("action") not in {"set_video_crop", "set_timed_crops"}
+            ]
+            sanitized["planned_steps"].append(
+                {
+                    "action": "set_timed_crops",
+                    "reason": f"Pass 2 grounded {len(non_ov)} situational crop window(s)",
+                    "params": {"crops": non_ov},
+                }
+            )
+
+    if synthesized_steps:
+        existing_acts = {st.get("action") for st in sanitized["planned_steps"]}
+        for st in synthesized_steps:
+            if st["action"] not in existing_acts or st["action"] in {"add_zoom_effect", "add_sfx_clip", "set_clip_speed"}:
+                sanitized["planned_steps"].append(st)
+
+    sanitized["situational_moments"] = sit_moments
+    sanitized["detected_moments"] = [
+        {
+            "start": sm["start"],
+            "end": sm["end"],
+            "moment_type": sm["moment_type"],
+            "description": sm["evidence_summary"] or sm["trigger_matched"],
+            "target_subject": sm["target_description"][:80],
+            "trigger_matched": sm["trigger_matched"],
+            "evidence_summary": sm["evidence_summary"],
+            "confidence": sm["confidence"],
+            **({"target_box": sm["target_box"]} if sm.get("target_box") else {}),
+        }
+        for sm in sit_moments
+    ]
+
+    projected = project_visual_plan_to_canvas(
+        sanitized,
+        project_state,
+        is_raw_source=not include_aspect_pad,
+    )
+    return projected, f"gemini:{used_model} (av-pass1+pass2)"
+
+
 def plan_visual_edits_with_gemini(
     prompt: str,
     project_state: ProjectState,
@@ -1281,6 +2030,7 @@ def plan_visual_edits_with_gemini(
         cv_analysis: Optional[Dict[str, Any]] = None
         som_jpeg: Optional[bytes] = None
         som_proposals: List[Dict[str, Any]] = []
+        is_situational = _is_situational_visual_prompt(prompt, director_brief=director_brief)
         is_spatial_request = wants_crop or any(
             k in prompt.lower()
             for k in ("split", "crop", "circle", "arrow", "box", "highlight", "zoom")
@@ -1291,10 +2041,37 @@ def plan_visual_edits_with_gemini(
                     project_state,
                     downloads_dir,
                     num_frames=16,
-                    include_audio=False,
+                    include_audio=is_situational,
+                    include_situational=is_situational,
                 )
             except Exception:
                 cv_analysis = None
+
+        if is_situational and has_gemini and project_state.tracks.clips:
+            try:
+                av_res = _run_situational_av_pass1_and_pass2(
+                    prompt=prompt,
+                    project_state=project_state,
+                    transcript_tl_text=transcript_tl_text,
+                    source_mp4=source_mp4,
+                    downloads_dir=downloads_dir,
+                    sfx_assets=sfx_assets,
+                    director_brief=director_brief,
+                    cv_analysis=cv_analysis,
+                    gemini_key=gemini_key,
+                    include_aspect_pad=include_aspect_pad,
+                )
+                if av_res is not None:
+                    av_plan, av_tag = av_res
+                    with _CACHE_LOCK:
+                        if len(_VISUAL_PLAN_CACHE) >= 16:
+                            oldest_plan = next(iter(_VISUAL_PLAN_CACHE), None)
+                            if oldest_plan is not None:
+                                _VISUAL_PLAN_CACHE.pop(oldest_plan, None)
+                        _VISUAL_PLAN_CACHE[plan_cache_key] = (now_ts, copy.deepcopy(av_plan), av_tag)
+                    return av_plan, av_tag
+            except Exception as exc:
+                print(f"[VisualPlanner] A/V situational Pass 1+2 fallback to keyframes: {exc}", flush=True)
 
         with _CACHE_LOCK:
             cached_kf = _KEYFRAME_CACHE.get(kf_cache_key)
@@ -1494,9 +2271,16 @@ def plan_visual_edits_with_gemini(
                 f"{json.dumps(compact_props)}\n"
                 "- You may pick `\"proposal_id\": <id>` directly on `panel_crops` / `subjects` / `set_video_crop` when a numbered box matches your target, OR measure native `box_2d: [ymin, xmin, ymax, xmax]` (0..1000) using the coordinate ruler.\n"
             )
+        cand_peaks_block = ""
+        if cv_analysis and cv_analysis.get("candidate_event_peaks"):
+            cand_peaks_block = (
+                "Grounded Multi-Signal Event Peaks (20Hz audio spikes, expression deltas, motion & cuts in TL sec):\n"
+                f"{json.dumps(cv_analysis['candidate_event_peaks'])}\n"
+            )
         prompt_context = (
             f"{director_block}"
             f"{som_summary_block}"
+            f"{cand_peaks_block}"
             f"{clip_notes_block}"
             f"User Prompt: {prompt}\n"
             f"Target Aspect Ratio: {project_state.workspaceState.targetAspectRatio}\n"
@@ -1514,6 +2298,7 @@ def plan_visual_edits_with_gemini(
                 or raw_dict.get("detected_moments")
                 or raw_dict.get("planned_steps")
                 or raw_dict.get("scene_summary")
+                or ("situational_moments" in raw_dict)
             ):
                 raise ValueError("Visual response lacked structured visual fields")
             sanitized = _sanitize_visual_plan(

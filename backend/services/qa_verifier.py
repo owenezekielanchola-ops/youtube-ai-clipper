@@ -440,20 +440,14 @@ def select_qa_timestamps(
         "intro_hook",
     )
 
-    # 2. Mid-caption
-    caps = project_state.tracks.captions or []
-    if caps:
-        mid_cap = caps[len(caps) // 2]
-        _add((mid_cap.start + mid_cap.end) * 0.5, "mid_caption")
-
-    # 3. Timed crop(s)
+    # 2. Timed crop(s) — sample every distinct timed crop (up to 4) so Critic verifies all situational moments
     timed_crops = [
         tc
         for tc in (project_state.workspaceState.timedCrops or [])
         if tc.start is not None and tc.end is not None and tc.end > tc.start
     ]
     if timed_crops:
-        for tc_idx, tc_item in enumerate(timed_crops[:2]):
+        for tc_idx, tc_item in enumerate(timed_crops[:4]):
             lbl = "timed_crop" if tc_idx == 0 else f"timed_crop_{tc_idx + 1}"
             _add((float(tc_item.start or 0.0) + float(tc_item.end or 1.0)) * 0.5, lbl)
     elif (
@@ -463,6 +457,12 @@ def select_qa_timestamps(
     ):
         c0 = project_state.workspaceState.crop
         _add((float(c0.start or 0.0) + float(c0.end or 1.0)) * 0.5, "timed_crop")
+
+    # 3. Mid-caption
+    caps = project_state.tracks.captions or []
+    if caps:
+        mid_cap = caps[len(caps) // 2]
+        _add((mid_cap.start + mid_cap.end) * 0.5, "mid_caption")
 
     # 4. Drawing callout
     drawings = project_state.tracks.drawings or []
@@ -2913,8 +2913,8 @@ def run_local_cv_precheck(
     src_w = preview_state.sourceVideo.width or cv.get("src_width") or 1920
     src_h = preview_state.sourceVideo.height or cv.get("src_height") or 1080
 
-    # Collect primary-source active panels to inspect: (label, rect_dict, panel_w, panel_h, is_split_panel)
-    targets: List[Tuple[str, Dict[str, float], int, int, bool]] = []
+    # Collect primary-source active panels to inspect: (label, rect_dict, panel_w, panel_h, is_split_panel, target_ts, timed_idx)
+    targets: List[Tuple[str, Dict[str, float], int, int, bool, Optional[float], Optional[int]]] = []
     ss = ws.splitScreen
     if ss is not None and ss.enabled:
         tr = max(0.15, min(0.85, float(ss.topRatio)))
@@ -2930,26 +2930,36 @@ def run_local_cv_precheck(
                 th = max(2, (int(round(out_h * tr)) // 2) * 2)
                 pw, ph = (out_w, th) if pkey == "top" else (out_w, max(2, out_h - th))
             if crop_en:
-                targets.append((pkey, dict(eff), pw, ph, True))
-    elif ws.timedCrops:
-        tc0 = ws.timedCrops[0]
-        targets.append(
-            ("single", {"x": float(tc0.x), "y": float(tc0.y), "w": float(tc0.w), "h": float(tc0.h)}, out_w, out_h, False)
-        )
-    elif ws.crop is not None:
+                targets.append((pkey, dict(eff), pw, ph, True, None, None))
+    if ws.timedCrops:
+        for tc_idx, tc_item in enumerate(ws.timedCrops[:4]):
+            mid_t = (
+                (float(tc_item.start) + float(tc_item.end)) * 0.5
+                if tc_item.start is not None and tc_item.end is not None
+                else None
+            )
+            lbl = "single" if tc_idx == 0 and not (ss is not None and ss.enabled) else f"timed_crop_{tc_idx + 1}"
+            targets.append(
+                (lbl, {"x": float(tc_item.x), "y": float(tc_item.y), "w": float(tc_item.w), "h": float(tc_item.h)}, out_w, out_h, False, mid_t, tc_idx)
+            )
+    elif not (ss is not None and ss.enabled) and ws.crop is not None:
         c = ws.crop
+        mid_c = (float(c.start) + float(c.end)) * 0.5 if c.start is not None and c.end is not None else None
         targets.append(
-            ("single", {"x": float(c.x), "y": float(c.y), "w": float(c.w), "h": float(c.h)}, out_w, out_h, False)
+            ("single", {"x": float(c.x), "y": float(c.y), "w": float(c.w), "h": float(c.h)}, out_w, out_h, False, mid_c, None)
         )
 
     if not targets:
         # Still verify source frames aren't solid blank
-        targets.append(("full", {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}, out_w, out_h, False))
+        targets.append(("full", {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}, out_w, out_h, False, None, None))
 
-    rep_rgb = sampled_frames[min(len(sampled_frames) - 1, len(sampled_frames) // 2)][1]
-    fh, fw = rep_rgb.shape[:2]
+    default_rep_rgb = sampled_frames[min(len(sampled_frames) - 1, len(sampled_frames) // 2)][1]
 
-    for p_label, rect, pw, ph, is_split in targets:
+    for p_label, rect, pw, ph, is_split, target_ts, timed_idx in targets:
+        rep_rgb = default_rep_rgb
+        if target_ts is not None and sampled_frames:
+            rep_rgb = min(sampled_frames, key=lambda item: abs(float(item[0]) - float(target_ts)))[1]
+        fh, fw = rep_rgb.shape[:2]
         rx, ry, rw, rh = float(rect["x"]), float(rect["y"]), float(rect["w"]), float(rect["h"])
 
         # (c) Blank / solid-black frame check
@@ -3022,11 +3032,24 @@ def run_local_cv_precheck(
                         elif tc.name == "update_split_panel" and isinstance(tc.arguments, dict) and tc.arguments.get("panel") == p_label:
                             tc.arguments = {**tc.arguments, "crop": {**repaired_rect, "fit_mode": "cover"}}
                             patched_here = True
-                elif p_label == "single":
+                elif p_label == "single" or p_label.startswith("timed_crop_"):
                     for tc in calls:
                         if tc.name == "set_video_crop" and isinstance(tc.arguments, dict):
-                            tc.arguments = {**tc.arguments, **repaired_rect}
-                            patched_here = True
+                            t_s = tc.arguments.get("start")
+                            t_e = tc.arguments.get("end")
+                            if (
+                                timed_idx is None
+                                or t_s is None
+                                or (target_ts is not None and t_e is not None and float(t_s) - 0.1 <= target_ts <= float(t_e) + 0.1)
+                            ):
+                                tc.arguments = {**tc.arguments, **repaired_rect}
+                                patched_here = True
+                        elif tc.name == "set_timed_crops" and isinstance(tc.arguments, dict) and isinstance(tc.arguments.get("crops"), list):
+                            crops_l = list(tc.arguments["crops"])
+                            if timed_idx is not None and 0 <= timed_idx < len(crops_l) and isinstance(crops_l[timed_idx], dict):
+                                crops_l[timed_idx] = {**crops_l[timed_idx], **repaired_rect}
+                                tc.arguments = {**tc.arguments, "crops": crops_l}
+                                patched_here = True
                 if patched_here:
                     rx, ry, rw, rh = (
                         repaired_rect["x"],

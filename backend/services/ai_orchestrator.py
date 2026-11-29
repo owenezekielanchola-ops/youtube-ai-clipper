@@ -1438,6 +1438,40 @@ def _enforce_crop_and_zoom_intent(
         )
     )
 
+    # Conditional situational crop guard: if Visual Planner ran A/V Pass 1 and found 0 matching
+    # situational moments (and no explicit time range was requested), do NOT fabricate a 0s-3.5s crop.
+    cond_rules_crop = [
+        r
+        for r in parse_situational_rules(prompt)
+        if any(k in r.action_description.lower() for k in ("crop", "focus", "close-up", "closeup", "zoom", "show"))
+    ]
+    if cond_rules_crop and visual_plan is not None and not (range_matches or explicit_for_dur_match):
+        stripped_p = prompt
+        for r in cond_rules_crop:
+            stripped_p = stripped_p.replace(r.condition, " ").replace(r.action_description, " ")
+        sp_low = stripped_p.lower()
+        has_uncond_crop = ("crop" in sp_low) or ("focus on" in sp_low)
+        has_vp_moments = bool(
+            (visual_plan.get("situational_moments") or [])
+            or (visual_plan.get("detected_moments") or [])
+            or any(
+                isinstance(st, dict) and st.get("action") in {"set_video_crop", "set_timed_crops"}
+                for st in (visual_plan.get("planned_steps") or [])
+            )
+        )
+        if not has_uncond_crop and not has_vp_moments:
+            cleaned_calls = [
+                tc
+                for tc in tool_calls
+                if tc.name != "set_timed_crops"
+                and not (
+                    tc.name == "set_video_crop"
+                    and (tc.arguments or {}).get("start") is not None
+                    and (tc.arguments or {}).get("end") is not None
+                )
+            ]
+            return cleaned_calls, None
+
     if not wants_remove_zoom and not wants_crop and not wants_reset_crop:
         return tool_calls, None
     if not wants_timed_crop and not _is_conditional_split_screen_prompt(prompt):
@@ -1741,6 +1775,29 @@ def _enforce_crop_and_zoom_intent(
         )
     )
 
+    def _box_for_window(cs: float, ce: float, fallback_box: Dict[str, Any]) -> Dict[str, Any]:
+        """Picks per-moment Pass 2 grounded box from visual_plan when available for (cs, ce)."""
+        if visual_plan:
+            best_b: Optional[Dict[str, Any]] = None
+            best_ov = 0.0
+            for mom in (visual_plan.get("situational_moments") or []) + (visual_plan.get("detected_moments") or []):
+                if not isinstance(mom, dict) or not isinstance(mom.get("target_box"), dict):
+                    continue
+                ms = _to_float(mom.get("start"), 0.0)
+                me = _to_float(mom.get("end"), ms)
+                ov = max(0.0, min(ce, me) - max(cs, ms))
+                if ov > best_ov:
+                    best_ov = ov
+                    best_b = mom["target_box"]
+            if best_b is not None:
+                return {
+                    "x": _to_float(best_b.get("x"), fallback_box["x"]),
+                    "y": _to_float(best_b.get("y"), fallback_box["y"]),
+                    "w": _to_float(best_b.get("w"), fallback_box["w"]),
+                    "h": _to_float(best_b.get("h"), fallback_box["h"]),
+                }
+        return fallback_box
+
     if existing_timed_crops_tc is not None:
         tc_args = dict(existing_timed_crops_tc.arguments or {})
         raw_crops = [dict(c) for c in (tc_args.get("crops") or []) if isinstance(c, dict)]
@@ -1762,7 +1819,8 @@ def _enforce_crop_and_zoom_intent(
         if not updated_crops and wants_timed_crop:
             base_box = _resolve_crop_box()
             for cs, ce in _resolve_crop_time_windows():
-                updated_crops.append({**base_box, "start": cs, "end": ce, "fit_mode": eff_crop_fit})
+                win_box = _box_for_window(cs, ce, base_box)
+                updated_crops.append({**win_box, "start": cs, "end": ce, "fit_mode": eff_crop_fit})
         tc_args["crops"] = updated_crops
         existing_timed_crops_tc.arguments = tc_args
         if updated_crops:
@@ -1773,7 +1831,7 @@ def _enforce_crop_and_zoom_intent(
             wins = _resolve_crop_time_windows()
             if len(wins) > 1:
                 crops_payload = [
-                    {**base_box, "start": cs, "end": ce, "fit_mode": eff_crop_fit}
+                    {**_box_for_window(cs, ce, base_box), "start": cs, "end": ce, "fit_mode": eff_crop_fit}
                     for cs, ce in wins
                 ]
                 filtered_calls.append(
@@ -1789,7 +1847,8 @@ def _enforce_crop_and_zoom_intent(
                 )
             else:
                 cs, ce = wins[0]
-                crop_args = {**base_box, "fit_mode": eff_crop_fit, "start": cs, "end": ce}
+                win_box = _box_for_window(cs, ce, base_box)
+                crop_args = {**win_box, "fit_mode": eff_crop_fit, "start": cs, "end": ce}
                 added_note_parts.append(
                     f"Cropped to subject region ({round(crop_args['w'] * 100)}%x{round(crop_args['h'] * 100)}%) from {cs:.1f}s to {ce:.1f}s"
                 )
@@ -1843,7 +1902,7 @@ def _enforce_crop_and_zoom_intent(
                     "h": _to_float(c_args0.get("h"), base_box["h"]),
                 }
                 crops_payload = [
-                    {**box0, "start": cs, "end": ce, "fit_mode": fit0}
+                    {**_box_for_window(cs, ce, box0), "start": cs, "end": ce, "fit_mode": fit0}
                     for cs, ce in wins
                 ]
                 filtered_calls = [tc for tc in filtered_calls if tc is not existing_crop_tcs[0]]
@@ -5664,7 +5723,156 @@ def parse_situational_rules(prompt: str) -> List[SituationalRule]:
                         applied=False,
                     )
                 )
+
+    # Action-first conditional pattern: "<edit action> whenever/when/if <condition>"
+    # (e.g. "Focus and crop onto the creator whenever something shocking happens")
+    if not rules:
+        action_verb_pat = re.compile(
+            r"\b(?:crop|focus|zoom|punch|slow|speed|mute|duck|silence|bleep|censor|"
+            r"sfx|sound|draw|arrow|circle|box|highlight|caption|cut\s+to|show)\b",
+            flags=re.IGNORECASE,
+        )
+        suffix_pat = re.compile(
+            rf"^({_seg_no_comma}{{3,140}}?)\s+\b(?:whenever|when|if)\b\s+({_seg}{{3,140}})$",
+            flags=re.IGNORECASE,
+        )
+        for clause in re.split(r"[.;\n]+", prompt):
+            c_clean = clause.strip()
+            if not c_clean:
+                continue
+            sm = suffix_pat.match(c_clean)
+            if sm:
+                act = re.sub(r"\s+", " ", sm.group(1)).strip()
+                cond = re.sub(r"\s+", " ", sm.group(2)).strip()
+                if (
+                    cond
+                    and act
+                    and action_verb_pat.search(act)
+                    and not re.match(r"^(?:if|when|whenever|tell\s+me|describe)\b", act, re.IGNORECASE)
+                ):
+                    key = cond.lower()
+                    if key not in seen_conds:
+                        seen_conds.add(key)
+                        rules.append(
+                            SituationalRule(
+                                condition=cond,
+                                action_description=act,
+                                evidence_source="none",
+                                applied=False,
+                            )
+                        )
     return rules
+
+
+def _extract_aligned_audio_peaks_tl(
+    project_state: ProjectState,
+    clips: List[ClipItem],
+    total_dur: float,
+    audio_20hz: Optional[Dict[str, Any]] = None,
+    min_time_tl: float = 0.0,
+) -> List[Tuple[float, float, str]]:
+    """
+    Returns timeline-aligned audio peak events [(peak_t_tl, strength_0_1, description)]
+    from per-clip 20 Hz PyAV RMS/onset curves (preferred), or clip-mapped legacy audioPeaks.
+    """
+    out: List[Tuple[float, float, str]] = []
+    if isinstance(audio_20hz, dict) and audio_20hz.get("rms"):
+        rms_list = [float(v) for v in (audio_20hz.get("rms") or [])]
+        max_rms = max(rms_list) if rms_list else 0.0
+        for ev in audio_20hz.get("audio_events") or []:
+            if not isinstance(ev, dict) or ev.get("timestamp") is None:
+                continue
+            pt = round(float(ev["timestamp"]), 2)
+            if pt < min_time_tl or pt > total_dur:
+                continue
+            inten = float(ev.get("intensity", 0.75))
+            sig = str(ev.get("signal") or "audio_rms_spike")
+            out.append((pt, inten, f"20Hz {sig} ({inten:.2f}) at {pt:.2f}s"))
+        if not out and (audio_20hz.get("peak_times_tl") or []):
+            for pt_raw in audio_20hz.get("peak_times_tl") or []:
+                pt = round(float(pt_raw), 2)
+                if pt >= min_time_tl and pt <= total_dur:
+                    out.append((pt, 0.85, f"20Hz audio RMS spike at {pt:.2f}s"))
+        if out or max_rms > 0:
+            out.sort(key=lambda item: item[1], reverse=True)
+            return out
+
+    # Fallback only if 20Hz PyAV audio was not extracted (e.g. unit test without .mp4 on disk):
+    # map sourceVideo.audioPeaks strictly through active clip sourceStart/sourceEnd/speed.
+    peaks = list(project_state.sourceVideo.audioPeaks or [])
+    if not peaks:
+        return []
+    orig_dur = float(project_state.sourceVideo.originalDuration or 0.0)
+    if orig_dur <= 0.0:
+        orig_dur = total_dur
+    sorted_p = sorted(float(v) for v in peaks)
+    median_p = sorted_p[len(sorted_p) // 2]
+    for idx, val_raw in enumerate(peaks):
+        val = float(val_raw)
+        if val < 0.72:
+            continue
+        if not (val - median_p >= 0.22 or val >= max(0.01, median_p) * 1.45 or val >= 0.78):
+            continue
+        src_t = (idx / float(max(1, len(peaks)))) * orig_dur
+        tl_t = _source_time_to_timeline(src_t, clips) if clips else src_t
+        if tl_t is None:
+            continue
+        pt = round(float(tl_t), 2)
+        if pt >= min_time_tl and pt <= total_dur:
+            out.append((pt, min(1.0, val), f"Audio peak {val:.2f} at {pt:.2f}s"))
+    out.sort(key=lambda item: item[1], reverse=True)
+    return out
+
+
+def _rule_matches_av_moment(
+    rule: SituationalRule,
+    cond_tokens: List[str],
+    moment: Dict[str, Any],
+    total_rules: int,
+) -> bool:
+    """
+    Matches a Stage 1 A/V situational moment semantically to a SituationalRule
+    via trigger_matched, action alignment, or evidence_summary without requiring
+    literal English keyword overlap between cond_tokens and evidence_summary.
+    """
+    trig_txt = str(moment.get("trigger_matched") or "").strip().lower()
+    ev_txt = str(moment.get("evidence_summary") or moment.get("description") or "").strip().lower()
+    mom_act = str(moment.get("action") or "").strip().lower()
+    act_low = rule.action_description.lower()
+
+    # Action compatibility check when multiple distinct rules exist
+    if total_rules > 1 and mom_act:
+        act_compat = {
+            "timed_crop": ("crop", "focus", "close-up", "closeup", "show", "cut to"),
+            "crop": ("crop", "focus", "close-up", "closeup", "show", "cut to"),
+            "zoom": ("zoom", "punch"),
+            "slow_mo": ("slow", "0."),
+            "sfx": ("sfx", "sound"),
+            "mute": ("mute", "silence", "bleep", "censor"),
+            "duck": ("duck", "lower", "quieter"),
+            "drawing": ("draw", "arrow", "circle", "box", "highlight"),
+            "caption": ("caption", "text", "commentary", "roast"),
+        }
+        expected_kws = act_compat.get(mom_act, ())
+        if expected_kws and not any(k in act_low for k in expected_kws):
+            return False
+
+    if trig_txt:
+        # Single rule evaluated directly by Gemini A/V Pass 1, or trigger overlap
+        if total_rules == 1:
+            return True
+        trig_toks = set(re.findall(r"[a-z0-9']+", trig_txt))
+        cond_all_toks = {t for t in re.findall(r"[a-z0-9']+", rule.condition.lower()) if len(t) >= 3}
+        if trig_toks & cond_all_toks:
+            return True
+
+    if total_rules == 1 and ev_txt and (
+        moment.get("trigger_matched") is not None or moment.get("evidence_summary") is not None
+    ):
+        return True
+
+    hay = f"{moment.get('moment_type', '')} {trig_txt} {ev_txt} {moment.get('target_subject', '')} {moment.get('target_description', '')}".lower()
+    return bool(cond_tokens and any(tok in hay for tok in cond_tokens))
 
 
 def evaluate_situational_rules(
@@ -5672,11 +5880,12 @@ def evaluate_situational_rules(
     project_state: ProjectState,
     transcript: Optional[Dict[str, Any]] = None,
     visual_plan: Optional[Dict[str, Any]] = None,
+    cv_analysis: Optional[Dict[str, Any]] = None,
 ) -> List[SituationalRule]:
     """
     Grounds each conditional rule against concrete clip evidence (word-level transcript,
-    audio peaks, or visual_plan detected_moments). Strictly skips (applied=False) any rule
-    whose trigger does not occur in the clip.
+    per-clip 20 Hz audio energy peaks, or Gemini A/V Pass 1 situational/detected moments).
+    Strictly skips (applied=False) any rule whose trigger does not occur in the clip.
     """
     if not rules:
         return []
@@ -5699,13 +5908,18 @@ def evaluate_situational_rules(
     )
     words = (transcript or {}).get("words") or []
     segments = (transcript or {}).get("segments") or []
+    sit_moments = [
+        m for m in ((visual_plan or {}).get("situational_moments") or []) if isinstance(m, dict)
+    ]
     moments = [
         m for m in ((visual_plan or {}).get("detected_moments") or []) if isinstance(m, dict)
     ]
-    subjects = [
-        s for s in ((visual_plan or {}).get("subjects") or []) if isinstance(s, dict)
-    ]
-    peaks = list(project_state.sourceVideo.audioPeaks or [])
+    pass1_ran = bool((visual_plan or {}).get("situational_pass1_ran"))
+    audio_20hz = (
+        (cv_analysis or {}).get("audio_20hz")
+        or (((visual_plan or {}).get("cv_grounding") or {}).get("audio_20hz"))
+        or {}
+    )
 
     evaluated: List[SituationalRule] = []
     for rule in rules:
@@ -5741,47 +5955,50 @@ def evaluate_situational_rules(
             evaluated.append(matched_rule)
             continue
 
-        # 0b. Conditional slow-mo requires concrete visual impact/fail/twist/reaction or distinct audio spike >= 1.5s
+        # 0b. Conditional slow-mo requires concrete A/V situational match, visual impact/fail/twist, or 20Hz audio spike >= 1.5s
         if is_slow_rule:
             allow_intro = bool(
                 re.search(r"\b(?:start|beginning|intro|opening)\b", cond_low)
                 or re.search(r"\b(?:start|beginning|intro|opening)\b", act_low)
             )
             min_slow_t = 0.0 if allow_intro else 1.5
-            for mom in moments:
+            for mom in sit_moments + moments:
                 ms = float(mom.get("start", 0.0))
                 me = float(mom.get("end", ms + 1.2))
                 mtype = str(mom.get("moment_type") or "").lower()
                 if ms < min_slow_t or mtype == "hook":
                     continue
-                hay = f"{mtype} {mom.get('description', '')} {mom.get('target_subject', '')}".lower()
-                dynamic_match = mtype in {"action", "reaction", "punchline", "funny"} or any(
-                    tok in hay for tok in cond_tokens
-                ) or any(
-                    k in hay for k in ("impact", "fail", "fall", "drop", "crash", "twist", "shock", "hit", "gasp", "stumble")
+                if mom.get("confidence") is not None and float(mom.get("confidence", 1.0)) < 0.45:
+                    continue
+                hay = f"{mtype} {mom.get('description', '')} {mom.get('evidence_summary', '')} {mom.get('trigger_matched', '')} {mom.get('target_subject', '')}".lower()
+                semantic_match = _rule_matches_av_moment(rule, cond_tokens, mom, len(rules))
+                dynamic_match = semantic_match or (
+                    not pass1_ran
+                    and (
+                        mtype in {"action", "reaction", "punchline", "funny", "shocking", "fail"}
+                        or any(k in hay for k in ("impact", "fail", "fall", "drop", "crash", "twist", "shock", "hit", "gasp", "stumble"))
+                    )
                 )
                 if dynamic_match:
                     st = round(ms, 2)
                     en = round(min(total_dur, max(st + 0.8, min(st + 1.5, me))), 2)
                     if en - st >= 0.5:
-                        matched_rule.evidence_source = "vision"
-                        matched_rule.evidence = str(mom.get("description") or mtype or "impact moment")[:120]
+                        ev_src = str(mom.get("evidence_source") or "vision")
+                        matched_rule.evidence_source = ev_src if ev_src in {"transcript", "audio_peaks", "vision"} else "vision"
+                        matched_rule.evidence = str(mom.get("evidence_summary") or mom.get("description") or mtype or "impact moment")[:120]
                         matched_rule.evidence_start = st
                         matched_rule.evidence_end = en
                         matched_rule.applied = True
                         break
-            if not matched_rule.applied and peaks:
-                sorted_p = sorted(float(v) for v in peaks)
-                median_p = sorted_p[len(sorted_p) // 2]
-                start_idx = min(len(peaks) - 1, int((min_slow_t / max(0.5, total_dur)) * len(peaks)))
-                cand_indices = [i for i in range(start_idx, len(peaks))]
-                if cand_indices:
-                    max_idx = max(cand_indices, key=lambda i: float(peaks[i]))
-                    max_val = float(peaks[max_idx])
-                    peak_t = round((max_idx / max(1, len(peaks))) * total_dur, 2)
-                    if peak_t >= min_slow_t and max_val >= 0.78 and (max_val - median_p >= 0.25 or max_val >= max(0.01, median_p) * 1.45):
+            if not matched_rule.applied and not (pass1_ran and not sit_moments):
+                aligned_peaks = _extract_aligned_audio_peaks_tl(
+                    project_state, clips, total_dur, audio_20hz=audio_20hz, min_time_tl=min_slow_t
+                )
+                if aligned_peaks:
+                    peak_t, strength, desc = aligned_peaks[0]
+                    if strength >= 0.72:
                         matched_rule.evidence_source = "audio_peaks"
-                        matched_rule.evidence = f"Audio spike {max_val:.2f} at {peak_t:.2f}s"
+                        matched_rule.evidence = desc[:120]
                         matched_rule.evidence_start = peak_t
                         matched_rule.evidence_end = round(min(total_dur, peak_t + 1.2), 2)
                         matched_rule.applied = True
@@ -5834,40 +6051,41 @@ def evaluate_situational_rules(
                         matched_rule.applied = True
                         break
 
-        # 2. Check Vision detected_moments & subjects
-        if not matched_rule.applied and cond_tokens and (moments or subjects):
-            for mom in moments:
-                hay = f"{mom.get('moment_type', '')} {mom.get('description', '')} {mom.get('target_subject', '')}".lower()
-                if any(tok in hay for tok in cond_tokens):
-                    matched_rule.evidence_source = "vision"
-                    matched_rule.evidence = str(mom.get("description") or mom.get("moment_type") or "vision moment")[:120]
+        # 2. Semantic A/V Vision grounding (Gemini Pass 1 situational_moments + detected_moments)
+        # No literal cond_tokens overlap required when trigger_matched / evidence_summary is grounded.
+        if not matched_rule.applied and (sit_moments or moments):
+            for mom in sit_moments + moments:
+                if mom.get("confidence") is not None and float(mom.get("confidence", 1.0)) < 0.45:
+                    continue
+                if _rule_matches_av_moment(rule, cond_tokens, mom, len(rules)):
+                    ev_src = str(mom.get("evidence_source") or "vision")
+                    matched_rule.evidence_source = ev_src if ev_src in {"transcript", "audio_peaks", "vision"} else "vision"
+                    matched_rule.evidence = str(
+                        mom.get("evidence_summary")
+                        or mom.get("description")
+                        or mom.get("trigger_matched")
+                        or mom.get("moment_type")
+                        or "vision moment"
+                    )[:120]
                     matched_rule.evidence_start = round(float(mom.get("start", 0.0)), 2)
                     matched_rule.evidence_end = round(float(mom.get("end", 1.5)), 2)
                     matched_rule.applied = True
                     break
-            if not matched_rule.applied:
-                for sub in subjects:
-                    lbl = str(sub.get("label") or "").lower()
-                    if any(tok in lbl for tok in cond_tokens):
-                        matched_rule.evidence_source = "vision"
-                        matched_rule.evidence = f"Visible subject '{sub.get('label')}'"
-                        matched_rule.evidence_start = 0.0
-                        matched_rule.evidence_end = round(min(total_dur, 3.0), 2)
-                        matched_rule.applied = True
-                        break
 
-        # 3. Check audioPeaks for loud/scream/peak conditions
-        audio_trigger_words = ("loud", "scream", "yell", "shout", "peak", "spike", "cheer", "noise", "bang")
-        if not matched_rule.applied and peaks and any(w in cond_low for w in audio_trigger_words):
-            max_idx = max(range(len(peaks)), key=lambda i: float(peaks[i]))
-            max_val = float(peaks[max_idx])
-            if max_val >= 0.72:
-                peak_t = round((max_idx / max(1, len(peaks))) * total_dur, 2)
-                matched_rule.evidence_source = "audio_peaks"
-                matched_rule.evidence = f"Audio peak {max_val:.2f} at {peak_t:.2f}s"
-                matched_rule.evidence_start = peak_t
-                matched_rule.evidence_end = round(min(total_dur, peak_t + 1.5), 2)
-                matched_rule.applied = True
+        # 3. Check timeline-aligned 20Hz audio energy peaks for loud/scream/peak conditions
+        audio_trigger_words = ("loud", "scream", "yell", "shout", "peak", "spike", "cheer", "noise", "bang", "gasp", "laugh")
+        if not matched_rule.applied and any(w in cond_low for w in audio_trigger_words):
+            aligned_peaks = _extract_aligned_audio_peaks_tl(
+                project_state, clips, total_dur, audio_20hz=audio_20hz, min_time_tl=0.0
+            )
+            if aligned_peaks:
+                peak_t, strength, desc = aligned_peaks[0]
+                if strength >= 0.65:
+                    matched_rule.evidence_source = "audio_peaks"
+                    matched_rule.evidence = desc[:120]
+                    matched_rule.evidence_start = peak_t
+                    matched_rule.evidence_end = round(min(total_dur, peak_t + 1.5), 2)
+                    matched_rule.applied = True
 
         evaluated.append(matched_rule)
     return evaluated
@@ -6871,6 +7089,7 @@ def build_grounded_edit_plan(
     transcript: Optional[Dict[str, Any]] = None,
     visual_plan: Optional[Dict[str, Any]] = None,
     director_brief: Optional[Dict[str, Any]] = None,
+    cv_analysis: Optional[Dict[str, Any]] = None,
 ) -> Tuple[EditPlan, List[ToolCallSchema]]:
     """
     Builds a validated EditPlan separating global_settings, grounded situational_rules,
@@ -6902,7 +7121,11 @@ def build_grounded_edit_plan(
     # Evaluate situational rules strictly against clip evidence
     raw_rules = parse_situational_rules(prompt)
     evaluated_rules = evaluate_situational_rules(
-        raw_rules, project_state, transcript=transcript, visual_plan=visual_plan
+        raw_rules,
+        project_state,
+        transcript=transcript,
+        visual_plan=visual_plan,
+        cv_analysis=cv_analysis,
     )
 
     working_calls = list(tool_calls)
@@ -6962,7 +7185,8 @@ def build_grounded_edit_plan(
         for r in evaluated_rules:
             prompt_without_rules = prompt_without_rules.replace(r.condition, "").replace(r.action_description, "")
         pw_low = prompt_without_rules.lower()
-        if any(k in cond_acts_low for k in ("zoom", "punch")) and "zoom" not in pw_low and "punch" not in pw_low:
+        pass1_zero = bool(visual_plan and visual_plan.get("situational_pass1_ran"))
+        if (pass1_zero or any(k in cond_acts_low for k in ("zoom", "punch"))) and "zoom" not in pw_low and "punch" not in pw_low:
             working_calls = [tc for tc in working_calls if tc.name != "add_zoom_effect"]
         if any(k in cond_acts_low for k in ("sfx", "sound")) and "sfx" not in pw_low and "sound" not in pw_low:
             working_calls = [
@@ -6978,6 +7202,14 @@ def build_grounded_edit_plan(
             k in pw_low for k in ("arrow", "circle", "draw", "box", "rect")
         ):
             working_calls = [tc for tc in working_calls if tc.name != "add_drawing"]
+        if any(k in cond_acts_low for k in ("crop", "focus", "close-up", "closeup")) and not any(
+            k in pw_low for k in ("crop", "focus", "split")
+        ):
+            working_calls = [
+                tc
+                for tc in working_calls
+                if tc.name not in {"set_timed_crops", "set_video_crop"}
+            ]
 
     # Strip ungrounded conditional mute/duck calls when audio rules did not match
     if evaluated_rules and not _is_explicit_full_video_mute(prompt):
@@ -7895,6 +8127,8 @@ def process_ai_edit(
     run_vision = (
         should_use_visual_planner(prompt, project_state)
         or bool(split_intent_for_vision.get("needs_vision"))
+        or bool(parse_situational_rules(prompt))
+        or bool((director_brief or {}).get("situational_triggers"))
         or (
             bool(director_brief is not None and director_brief.get("needs_vision"))
             and (deep_think or not preserve_framing_main)

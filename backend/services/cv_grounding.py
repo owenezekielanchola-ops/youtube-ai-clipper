@@ -196,6 +196,7 @@ def _get_face_landmarker(models_dir: Optional[Path] = None) -> Optional[Any]:
                 num_faces=2,
                 min_face_detection_confidence=0.45,
                 min_face_presence_confidence=0.45,
+                output_face_blendshapes=True,
             )
             landmarker = FaceLandmarker.create_from_options(options)
             if models_dir is None:
@@ -400,6 +401,23 @@ def sample_timeline_frames_pyav(
     return results, src_w, src_h
 
 
+def decode_timeline_frame_pyav(
+    source_mp4: Path,
+    clips: List[ClipItem],
+    tl_time: float,
+    max_dim: Optional[int] = 1080,
+) -> Optional[np.ndarray]:
+    """Decodes a single high-res RGB frame at the specified timeline second via PyAV."""
+    frames, _, _ = sample_timeline_frames_pyav(
+        source_mp4,
+        clips,
+        target_tl_times=[max(0.0, float(tl_time))],
+        num_frames=1,
+        max_dim=max_dim,
+    )
+    return frames[0][1] if frames else None
+
+
 def extract_clip_audio_energy_20hz(
     source_mp4: Path,
     clips: List[ClipItem],
@@ -510,12 +528,73 @@ def extract_clip_audio_energy_20hz(
     mean_v = float(np.mean(rms_arr))
     std_v = float(np.std(rms_arr))
     spike_thresh = max(med + 4.0 * max(mad, 1e-4), mean_v + 1.5 * max(std_v, 1e-4))
+    max_rms = max(float(rms_arr.max()), 1e-4)
+
     peak_times: List[float] = []
     for i, val in enumerate(rms_arr):
         if float(val) >= spike_thresh and float(val) > 1e-3:
             t_val = all_times[i]
             if not peak_times or (t_val - peak_times[-1]) >= 0.4:
                 peak_times.append(t_val)
+
+    # Sudden loudness jumps (high positive onset flux)
+    med_on = float(np.median(onset))
+    mad_on = float(np.median(np.abs(onset - med_on)))
+    mean_on = float(np.mean(onset))
+    std_on = float(np.std(onset))
+    jump_thresh = max(med_on + 4.0 * max(mad_on, 1e-4), mean_on + 2.0 * max(std_on, 1e-4))
+    max_on = max(float(onset.max()), 1e-4)
+    jump_times: List[float] = []
+    for i, ov in enumerate(onset):
+        if float(ov) >= jump_thresh and float(rms_arr[i]) > 2e-3:
+            t_val = all_times[i]
+            if not jump_times or (t_val - jump_times[-1]) >= 0.4:
+                jump_times.append(t_val)
+
+    # Abrupt silence-to-spike onset timestamps (quiet >=0.4s window immediately before spike)
+    silence_to_spike_times: List[float] = []
+    quiet_pre_bins = max(4, int(round(0.45 * hz)))
+    for i, val in enumerate(rms_arr):
+        if float(val) < max(spike_thresh * 0.75, 0.025) or float(val) <= 2e-3:
+            continue
+        pre_lo = max(0, i - quiet_pre_bins - 1)
+        pre_hi = max(pre_lo, i - 1)
+        if pre_hi - pre_lo < 3:
+            continue
+        pre_med = float(np.median(rms_arr[pre_lo:pre_hi]))
+        if pre_med <= max(med * 0.7, 0.015) and pre_med < float(val) * 0.35:
+            t_val = all_times[i]
+            if not silence_to_spike_times or (t_val - silence_to_spike_times[-1]) >= 0.5:
+                silence_to_spike_times.append(t_val)
+
+    audio_events: List[Dict[str, Any]] = []
+    for t_val in peak_times:
+        idx = min(len(rms_arr) - 1, max(0, int(round((t_val - (0.5 * bin_dur_tl)) * hz))))
+        audio_events.append(
+            {
+                "timestamp": t_val,
+                "signal": "audio_rms_spike",
+                "intensity": round(min(1.0, float(rms_arr[idx]) / max_rms), 3),
+            }
+        )
+    for t_val in jump_times:
+        idx = min(len(onset) - 1, max(0, int(round((t_val - (0.5 * bin_dur_tl)) * hz))))
+        audio_events.append(
+            {
+                "timestamp": t_val,
+                "signal": "audio_loudness_jump",
+                "intensity": round(min(1.0, float(onset[idx]) / max_on), 3),
+            }
+        )
+    for t_val in silence_to_spike_times:
+        idx = min(len(rms_arr) - 1, max(0, int(round((t_val - (0.5 * bin_dur_tl)) * hz))))
+        audio_events.append(
+            {
+                "timestamp": t_val,
+                "signal": "audio_silence_to_spike",
+                "intensity": round(min(1.0, float(rms_arr[idx]) / max_rms), 3),
+            }
+        )
 
     return {
         "hz": hz,
@@ -524,6 +603,9 @@ def extract_clip_audio_energy_20hz(
         "rms": [float(v) for v in all_rms],
         "onset_flux": [round(float(v), 6) for v in onset],
         "peak_times_tl": peak_times,
+        "jump_times_tl": jump_times,
+        "silence_to_spike_times_tl": silence_to_spike_times,
+        "audio_events": audio_events,
     }
 
 
@@ -1168,28 +1250,369 @@ def compute_motion_saliency(
     }
 
 
+REACTION_BLENDSHAPES: Tuple[str, ...] = (
+    "jawOpen",
+    "mouthSmileLeft",
+    "mouthSmileRight",
+    "eyeWideLeft",
+    "eyeWideRight",
+    "browInnerUp",
+    "mouthFrownLeft",
+    "mouthFrownRight",
+)
+
+
+def detect_expression_delta_peaks(
+    frames: List[Tuple[float, np.ndarray]],
+    face_tracks: Optional[List[Dict[str, Any]]] = None,
+    models_dir: Optional[Path] = None,
+    landmarker: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Tracks frame-to-frame deltas on key MediaPipe FaceLandmarker reaction blendshapes
+    (jawOpen, mouthSmileLeft/Right, eyeWideLeft/Right, browInnerUp, mouthFrownLeft/Right)
+    at 2-3 fps and returns peak reaction timestamp windows.
+    """
+    if len(frames) < 2:
+        return []
+    lm = landmarker if landmarker is not None else _get_face_landmarker(models_dir=models_dir)
+    if lm is None:
+        return []
+
+    try:
+        import mediapipe as mp
+    except Exception:
+        return []
+
+    primary_box: Optional[Dict[str, float]] = None
+    if face_tracks:
+        best_ft = max(face_tracks, key=lambda ft: float(ft.get("persistence", 0.0)))
+        if isinstance(best_ft.get("box"), dict):
+            primary_box = best_ft["box"]
+
+    # Subsample to ~2-3 fps max (cap 60 frames) if caller passed denser frames
+    sampled = list(frames)
+    if len(sampled) > 60:
+        step = max(1, len(sampled) // 60)
+        sampled = sampled[::step][:60]
+
+    series: List[Tuple[float, Dict[str, float]]] = []
+    for ts, rgb in sampled:
+        if rgb is None or rgb.size == 0:
+            continue
+        h, w = rgb.shape[:2]
+        roi = rgb
+        if primary_box is not None:
+            pad_x = max(0.05, float(primary_box["w"]) * 0.50)
+            pad_y = max(0.06, float(primary_box["h"]) * 0.50)
+            rx0 = max(0, int(round((float(primary_box["x"]) - pad_x) * w)))
+            ry0 = max(0, int(round((float(primary_box["y"]) - pad_y) * h)))
+            rx1 = min(w, int(round((float(primary_box["x"]) + float(primary_box["w"]) + pad_x) * w)))
+            ry1 = min(h, int(round((float(primary_box["y"]) + float(primary_box["h"]) + pad_y) * h)))
+            if rx1 - rx0 >= 24 and ry1 - ry0 >= 24:
+                roi = np.ascontiguousarray(rgb[ry0:ry1, rx0:rx1])
+        else:
+            roi = _resize_rgb_max_dim(rgb, 480)
+        if max(roi.shape[:2]) < 160:
+            scale = 160.0 / float(max(roi.shape[:2]))
+            roi = cv2.resize(
+                roi,
+                (max(32, int(round(roi.shape[1] * scale))), max(32, int(round(roi.shape[0] * scale)))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+        try:
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(roi))
+            res = lm.detect(mp_img)
+            bs_all = getattr(res, "face_blendshapes", None) or []
+            if not bs_all:
+                continue
+            cats = bs_all[0]
+            vec: Dict[str, float] = {}
+            for cat in cats:
+                cname = getattr(cat, "category_name", None) or getattr(cat, "display_name", None)
+                if cname in REACTION_BLENDSHAPES:
+                    vec[str(cname)] = float(getattr(cat, "score", 0.0) or 0.0)
+            if vec:
+                series.append((float(ts), vec))
+        except Exception:
+            continue
+
+    if len(series) < 2:
+        return []
+
+    deltas: List[Tuple[float, float, float, float, List[str]]] = []
+    for i in range(1, len(series)):
+        t_prev, v_prev = series[i - 1]
+        t_cur, v_cur = series[i]
+        if (t_cur - t_prev) > 2.0:
+            continue
+        diffs = {k: abs(float(v_cur.get(k, 0.0)) - float(v_prev.get(k, 0.0))) for k in REACTION_BLENDSHAPES}
+        total_delta = float(sum(diffs.values()))
+        top_keys = [k for k, dv in sorted(diffs.items(), key=lambda item: item[1], reverse=True) if dv >= 0.04][:3]
+        deltas.append((t_prev, t_cur, total_delta, max(diffs.values(), default=0.0), top_keys))
+
+    if not deltas:
+        return []
+
+    vals = np.asarray([d[2] for d in deltas], dtype=np.float32)
+    med = float(np.median(vals))
+    mad = float(np.median(np.abs(vals - med)))
+    thresh = max(0.16, med + 2.2 * max(mad, 0.02))
+    max_d = max(float(vals.max()), 0.25)
+
+    peaks: List[Dict[str, Any]] = []
+    for t_prev, t_cur, total_d, max_single_d, top_keys in deltas:
+        if total_d >= thresh or max_single_d >= 0.14:
+            if peaks and (t_cur - float(peaks[-1]["timestamp"])) < 0.6:
+                if total_d > float(peaks[-1]["delta"]):
+                    peaks[-1] = {
+                        "timestamp": round(t_cur, 3),
+                        "start": round(max(0.0, t_prev), 3),
+                        "end": round(t_cur + 0.5, 3),
+                        "delta": round(total_d, 4),
+                        "intensity": round(min(1.0, total_d / max_d), 3),
+                        "top_blendshapes": top_keys,
+                    }
+                continue
+            peaks.append(
+                {
+                    "timestamp": round(t_cur, 3),
+                    "start": round(max(0.0, t_prev), 3),
+                    "end": round(t_cur + 0.5, 3),
+                    "delta": round(total_d, 4),
+                    "intensity": round(min(1.0, total_d / max_d), 3),
+                    "top_blendshapes": top_keys,
+                }
+            )
+    return peaks
+
+
+def detect_visual_motion_peaks(
+    frames: List[Tuple[float, np.ndarray]],
+) -> List[Dict[str, Any]]:
+    """
+    Computes lightweight frame-diff motion energy across sampled frames and surfaces
+    sudden visual motion spikes as timestamp windows.
+    """
+    if len(frames) < 3:
+        return []
+    diffs: List[Tuple[float, float, float]] = []
+    prev_gray: Optional[np.ndarray] = None
+    prev_ts = 0.0
+    for ts, rgb in frames:
+        small = cv2.resize(rgb, (160, 90), interpolation=cv2.INTER_AREA) if max(rgb.shape[:2]) > 160 else rgb
+        gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        if prev_gray is not None:
+            mean_diff = float(np.abs(gray - prev_gray).mean())
+            diffs.append((prev_ts, float(ts), mean_diff))
+        prev_gray = gray
+        prev_ts = float(ts)
+    if not diffs:
+        return []
+
+    arr = np.asarray([d[2] for d in diffs], dtype=np.float32)
+    med = float(np.median(arr))
+    mad = float(np.median(np.abs(arr - med)))
+    thresh = max(8.0, med + 2.5 * max(mad, 1.0))
+    max_v = max(float(arr.max()), 1.0)
+    peaks: List[Dict[str, Any]] = []
+    for t_prev, t_cur, val in diffs:
+        if val >= thresh:
+            if peaks and (t_cur - float(peaks[-1]["timestamp"])) < 0.6:
+                if val > float(peaks[-1].get("_raw", 0.0)):
+                    peaks[-1] = {
+                        "timestamp": round(t_cur, 3),
+                        "start": round(max(0.0, t_prev), 3),
+                        "end": round(t_cur + 0.35, 3),
+                        "intensity": round(min(1.0, val / max_v), 3),
+                        "_raw": val,
+                    }
+                continue
+            peaks.append(
+                {
+                    "timestamp": round(t_cur, 3),
+                    "start": round(max(0.0, t_prev), 3),
+                    "end": round(t_cur + 0.35, 3),
+                    "intensity": round(min(1.0, val / max_v), 3),
+                    "_raw": val,
+                }
+            )
+    for p in peaks:
+        p.pop("_raw", None)
+    return peaks
+
+
+def build_candidate_event_peaks(
+    audio_20hz: Optional[Dict[str, Any]] = None,
+    expression_peaks: Optional[List[Dict[str, Any]]] = None,
+    motion_peaks: Optional[List[Dict[str, Any]]] = None,
+    shot_cuts: Optional[List[float]] = None,
+    total_dur: float = 0.0,
+    max_peaks: int = 18,
+) -> List[Dict[str, Any]]:
+    """
+    Merges multi-signal situational peaks (20Hz audio spikes/jumps/silence-to-spike,
+    MediaPipe expression blendshape deltas, visual motion spikes, and shot cuts)
+    into compact grounded timing hints for Gemini. Never hardcodes semantic labels.
+    """
+    raw_events: List[Dict[str, Any]] = []
+
+    if isinstance(audio_20hz, dict):
+        for ev in audio_20hz.get("audio_events") or []:
+            if isinstance(ev, dict) and ev.get("timestamp") is not None:
+                raw_events.append(
+                    {
+                        "timestamp": float(ev["timestamp"]),
+                        "signal": str(ev.get("signal") or "audio_rms_spike"),
+                        "intensity": float(ev.get("intensity", 0.7)),
+                    }
+                )
+        if not raw_events:
+            for t in audio_20hz.get("peak_times_tl") or []:
+                raw_events.append({"timestamp": float(t), "signal": "audio_rms_spike", "intensity": 0.75})
+
+    for ep in expression_peaks or []:
+        if isinstance(ep, dict) and ep.get("timestamp") is not None:
+            raw_events.append(
+                {
+                    "timestamp": float(ep["timestamp"]),
+                    "signal": "expression_delta",
+                    "intensity": float(ep.get("intensity", 0.7)),
+                }
+            )
+
+    for mp_ev in motion_peaks or []:
+        if isinstance(mp_ev, dict) and mp_ev.get("timestamp") is not None:
+            raw_events.append(
+                {
+                    "timestamp": float(mp_ev["timestamp"]),
+                    "signal": "motion_spike",
+                    "intensity": float(mp_ev.get("intensity", 0.6)),
+                }
+            )
+
+    for ct in shot_cuts or []:
+        raw_events.append({"timestamp": float(ct), "signal": "shot_cut", "intensity": 0.55})
+
+    if not raw_events:
+        return []
+
+    raw_events.sort(key=lambda e: e["timestamp"])
+    clusters: List[Dict[str, Any]] = []
+    for ev in raw_events:
+        t = ev["timestamp"]
+        if clusters and (t - float(clusters[-1]["_anchor"])) <= 0.65:
+            cl = clusters[-1]
+            if ev["signal"] not in cl["signals"]:
+                cl["signals"].append(ev["signal"])
+            cl["intensity"] = max(float(cl["intensity"]), float(ev["intensity"]))
+            # Multi-modal bonus when audio + visual/expression align
+            if len(cl["signals"]) >= 2:
+                cl["intensity"] = min(1.0, float(cl["intensity"]) + 0.12)
+            cl["end"] = round(min(total_dur, t + 0.4) if total_dur > 0 else t + 0.4, 2)
+            if ev["intensity"] >= cl["_best_ev_int"]:
+                cl["timestamp"] = round(t, 2)
+                cl["_best_ev_int"] = ev["intensity"]
+        else:
+            clusters.append(
+                {
+                    "timestamp": round(t, 2),
+                    "start": round(max(0.0, t - 0.35), 2),
+                    "end": round(min(total_dur, t + 0.45) if total_dur > 0 else t + 0.45, 2),
+                    "signals": [ev["signal"]],
+                    "intensity": round(min(1.0, float(ev["intensity"])), 3),
+                    "_anchor": t,
+                    "_best_ev_int": ev["intensity"],
+                }
+            )
+
+    for cl in clusters:
+        cl.pop("_anchor", None)
+        cl.pop("_best_ev_int", None)
+        cl["intensity"] = round(float(cl["intensity"]), 3)
+
+    if len(clusters) > max_peaks:
+        top_ranked = sorted(clusters, key=lambda c: float(c["intensity"]), reverse=True)[:max_peaks]
+        clusters = sorted(top_ranked, key=lambda c: float(c["timestamp"]))
+
+    return clusters
+
+
 def analyze_project_clip(
     project_state: ProjectState,
     downloads_dir: Path,
     num_frames: int = 16,
     include_audio: bool = True,
     models_dir: Optional[Path] = None,
+    include_situational: bool = False,
 ) -> Dict[str, Any]:
     """
     Runs or returns RAM-cached pure-CPU CV grounding analysis for the project's
     active timeline clips: shot boundaries, 20 Hz audio RMS/flux, persistent insets,
-    MediaPipe face tracks/landmarks, and motion saliency.
+    MediaPipe face tracks/landmarks, motion saliency, and optional Situational Signal Timeline.
     """
     cache_key = (project_state.projectId, compute_clips_signature(project_state))
     now_ts = time.time()
+    cached_entry: Optional[Dict[str, Any]] = None
     with _CV_CACHE_LOCK:
         cached = _CV_CACHE.get(cache_key)
         if cached and (now_ts - cached[0]) < _CV_CACHE_TTL_SEC:
             _CV_CACHE.move_to_end(cache_key)
-            return cached[1]
+            cached_entry = cached[1]
 
     source_mp4 = (downloads_dir / f"{project_state.projectId}.mp4").resolve()
     clips = list(project_state.tracks.clips or [])
+    if cached_entry is not None:
+        needs_audio = include_audio and not cached_entry.get("audio_20hz")
+        needs_sit = include_situational and "candidate_event_peaks" not in cached_entry
+        if not needs_audio and not needs_sit:
+            return cached_entry
+        # Upgrade cached entry with missing audio/situational timeline without redoing inset/face tracking
+        upgraded = dict(cached_entry)
+        if needs_audio and source_mp4.is_file() and clips:
+            upgraded["audio_20hz"] = extract_clip_audio_energy_20hz(source_mp4, clips)
+        if needs_sit and upgraded.get("available"):
+            tl_dur = total_timeline_duration(clips)
+            sit_n = min(64, max(16, int(round(tl_dur * 2.5)))) if tl_dur > 0 else num_frames
+            sit_frames = upgraded.get("sampled_frames") or []
+            if len(sit_frames) < sit_n and source_mp4.is_file() and clips:
+                dense_frames, _, _ = sample_timeline_frames_pyav(
+                    source_mp4, clips, num_frames=sit_n, max_dim=480
+                )
+                if dense_frames:
+                    sit_frames = dense_frames
+            expr_peaks = detect_expression_delta_peaks(
+                sit_frames,
+                face_tracks=upgraded.get("faces") or [],
+                models_dir=models_dir,
+            )
+            mot_peaks = detect_visual_motion_peaks(sit_frames)
+            dense_cuts = detect_shot_boundaries(sit_frames) if len(sit_frames) > len(upgraded.get("sampled_frames") or []) else (upgraded.get("shot_cuts") or [])
+            if dense_cuts:
+                upgraded["shot_cuts"] = dense_cuts
+            cand_peaks = build_candidate_event_peaks(
+                audio_20hz=upgraded.get("audio_20hz"),
+                expression_peaks=expr_peaks,
+                motion_peaks=mot_peaks,
+                shot_cuts=upgraded.get("shot_cuts"),
+                total_dur=tl_dur,
+            )
+            upgraded["expression_peaks"] = expr_peaks
+            upgraded["motion_peaks"] = mot_peaks
+            upgraded["candidate_event_peaks"] = cand_peaks
+            upgraded["situational_timeline"] = {
+                "duration_tl": round(tl_dur, 3),
+                "candidate_event_peaks": cand_peaks,
+                "audio_peak_times_tl": list((upgraded.get("audio_20hz") or {}).get("peak_times_tl") or []),
+                "expression_peak_times_tl": [p["timestamp"] for p in expr_peaks],
+                "motion_peak_times_tl": [p["timestamp"] for p in mot_peaks],
+                "shot_cuts": list(upgraded.get("shot_cuts") or []),
+            }
+        with _CV_CACHE_LOCK:
+            _CV_CACHE[cache_key] = (now_ts, upgraded)
+            _CV_CACHE.move_to_end(cache_key)
+        return upgraded
+
     if not source_mp4.is_file() or not clips:
         return {
             "available": False,
@@ -1198,6 +1621,9 @@ def analyze_project_clip(
             "insets": [],
             "faces": [],
             "motion_saliency": {},
+            "expression_peaks": [],
+            "motion_peaks": [],
+            "candidate_event_peaks": [],
             "rep_frame_rgb": None,
             "src_width": project_state.sourceVideo.width or 0,
             "src_height": project_state.sourceVideo.height or 0,
@@ -1214,6 +1640,9 @@ def analyze_project_clip(
             "insets": [],
             "faces": [],
             "motion_saliency": {},
+            "expression_peaks": [],
+            "motion_peaks": [],
+            "candidate_event_peaks": [],
             "rep_frame_rgb": None,
             "src_width": src_w or project_state.sourceVideo.width or 0,
             "src_height": src_h or project_state.sourceVideo.height or 0,
@@ -1247,6 +1676,42 @@ def analyze_project_clip(
         "src_width": src_w or project_state.sourceVideo.width or rep_rgb.shape[1],
         "src_height": src_h or project_state.sourceVideo.height or rep_rgb.shape[0],
     }
+
+    if include_situational:
+        tl_dur = total_timeline_duration(clips)
+        sit_n = min(64, max(len(frames), int(round(tl_dur * 2.5)))) if tl_dur > 0 else len(frames)
+        sit_frames = frames
+        if sit_n > len(frames):
+            dense_frames, _, _ = sample_timeline_frames_pyav(
+                source_mp4, clips, num_frames=sit_n, max_dim=480
+            )
+            if dense_frames:
+                sit_frames = dense_frames
+                dense_cuts = detect_shot_boundaries(sit_frames)
+                if dense_cuts:
+                    analysis["shot_cuts"] = dense_cuts
+        expr_peaks = detect_expression_delta_peaks(
+            sit_frames, face_tracks=face_tracks, models_dir=models_dir
+        )
+        mot_peaks = detect_visual_motion_peaks(sit_frames)
+        cand_peaks = build_candidate_event_peaks(
+            audio_20hz=audio_20hz,
+            expression_peaks=expr_peaks,
+            motion_peaks=mot_peaks,
+            shot_cuts=analysis["shot_cuts"],
+            total_dur=tl_dur,
+        )
+        analysis["expression_peaks"] = expr_peaks
+        analysis["motion_peaks"] = mot_peaks
+        analysis["candidate_event_peaks"] = cand_peaks
+        analysis["situational_timeline"] = {
+            "duration_tl": round(tl_dur, 3),
+            "candidate_event_peaks": cand_peaks,
+            "audio_peak_times_tl": list((audio_20hz or {}).get("peak_times_tl") or []),
+            "expression_peak_times_tl": [p["timestamp"] for p in expr_peaks],
+            "motion_peak_times_tl": [p["timestamp"] for p in mot_peaks],
+            "shot_cuts": list(analysis["shot_cuts"]),
+        }
 
     with _CV_CACHE_LOCK:
         _CV_CACHE[cache_key] = (now_ts, analysis)
