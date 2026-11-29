@@ -833,6 +833,10 @@ export const CenterVideoPlayer: React.FC = () => {
     return null;
   }, [project.workspaceState.timedCrops, playhead]);
 
+  const hasActiveTimedCrop = Boolean(
+    activeTimedCropItem || (isTimedCrop && isCropActiveAtPlayhead),
+  );
+
   const playbackCrop: VideoCropRect = activeTimedCropItem
     ? activeTimedCropItem
     : hasActiveCrop && isCropActiveAtPlayhead
@@ -842,7 +846,8 @@ export const CenterVideoPlayer: React.FC = () => {
 
   const splitScreen = project.workspaceState.splitScreen;
   const isSplitActive = Boolean(
-    splitScreen?.enabled &&
+    !hasActiveTimedCrop &&
+      splitScreen?.enabled &&
       (splitScreen.start == null ||
         splitScreen.end == null ||
         (playhead >= splitScreen.start && playhead <= splitScreen.end)),

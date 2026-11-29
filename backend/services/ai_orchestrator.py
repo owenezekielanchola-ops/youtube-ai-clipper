@@ -567,14 +567,19 @@ def _parse_router_intent(raw_text: str) -> Optional[str]:
     return None
 
 
-def _classify_prompt_intent_with_ai(prompt: str) -> Tuple[str, str]:
+def _classify_prompt_intent_with_ai(
+    prompt: str,
+    project_state: Optional[ProjectState] = None,
+) -> Tuple[str, str]:
     """
     Hybrid 0ms-keyword + AI Intent Router with multi-model & cross-provider failover:
-    - Instant keyword fast-path for unmistakable viral or edit prompts.
+    - Instant keyword fast-path for unmistakable viral or edit prompts (including situational
+      editing on already-loaded active clips).
     - Otherwise asks the fast Groq Router chain (GPT OSS 20B -> Qwen 3.8 27B -> GPT OSS 120B -> backups),
       failing over to Gemini if Groq fails, then to a deterministic keyword heuristic.
     """
     lowered = prompt.lower()
+    has_active_clips = bool(project_state is not None and (project_state.tracks.clips or []))
     explicit_clip_discovery = any(
         p in lowered
         for p in (
@@ -585,14 +590,44 @@ def _classify_prompt_intent_with_ai(prompt: str) -> Tuple[str, str]:
             "make a short",
             "create a short",
         )
+    ) or bool(
+        re.search(
+            r"\b(?:find|search|extract|isolate|pick|pull)\s+(?:the\s+)?(?:best|top|viral|funny|funniest|most|key|highlight|interesting|\d+)\b"
+            r"|\bfrom\s+the\s+(?:full\s+)?(?:vod|video|stream)\b"
+            r"|\b(?:viral|highlight)\s+clips?\b",
+            lowered,
+        )
     )
+    situational_edit_cue = bool(
+        re.search(
+            r"\b(?:focus\s+on|close[\s-]?up\s+(?:on|of)|cut\s+to|switch\s+to|frame\s+(?:in\s+)?on|follow|track|"
+            r"show\s+(?:only\s+)?(?:his|her|their|the\s+\w+'?s?)\s+(?:face|reaction|webcam|cam)|"
+            r"split[\s-]?screen|side[\s-]?by[\s-]?side|top\s+half|bottom\s+half)\b",
+            lowered,
+        )
+        or (
+            re.search(
+                r"\b(?:whenever|when\s+(?:something|someone|he|she|they|it|there'?s))\b",
+                lowered,
+            )
+            and re.search(
+                r"\b(?:face|reaction|webcam|cam|focus|crop|zoom|slow|speed|mute|duck|caption|sfx|sound|draw|arrow|circle|screen|panel|close)\b",
+                lowered,
+            )
+        )
+    )
+    if has_active_clips and situational_edit_cue and not explicit_clip_discovery:
+        return "timeline_edit", "keyword-fast-path"
+
     if _has_phrase_or_word(lowered, CAPCUT_EFFECT_KEYWORDS) and not explicit_clip_discovery:
         return "timeline_edit", "keyword-fast-path"
 
     if is_visual_commentary_caption_request(prompt) and not explicit_clip_discovery:
         return "timeline_edit", "keyword-fast-path"
 
-    if _should_use_gemini_viral_pipeline(prompt):
+    if _should_use_gemini_viral_pipeline(prompt) and not (
+        has_active_clips and situational_edit_cue and not explicit_clip_discovery
+    ):
         return "viral_discovery", "keyword-fast-path"
 
     if _has_phrase_or_word(lowered, FAST_EDIT_KEYWORDS) and not _has_phrase_or_word(
@@ -603,11 +638,12 @@ def _classify_prompt_intent_with_ai(prompt: str) -> Tuple[str, str]:
     router_system_prompt = (
         "You are a fast intent router for a YouTube AI video editor.\n"
         "Classify the user's request into EXACTLY ONE label:\n"
-        "- viral_discovery: finding, clipping, extracting, or isolating interesting/emotional/"
-        "specific moments, stories, reactions, topics, or highlights from the full video.\n"
+        "- viral_discovery: finding, clipping, extracting, or isolating NEW clips/highlights "
+        "from the full source video/VOD (not editing an already-loaded clip).\n"
         "- timeline_edit: trimming/cutting specific timestamps, removing pauses/silence, splitting, "
         "deleting clips, changing aspect ratio, generating/styling captions, zoom effects "
-        "(zoom in/out, punch-in, removing zoom), cropping video frame (full clip or timed crop for a while), "
+        "(zoom in/out, punch-in, removing zoom), cropping or focusing on a face/subject/region "
+        "(full clip, split-screen, or situational/timed edits like 'focus on his face when something shocking happens'), "
         "drawing lines/arrows/circles/highlights, changing playback speed, "
         "or adding/removing sound effects (SFX).\n"
         "Reply with ONLY one token: viral_discovery or timeline_edit."
@@ -662,7 +698,9 @@ def _classify_prompt_intent_with_ai(prompt: str) -> Tuple[str, str]:
                 continue
 
     heuristic_words = DISCOVERY_HINT_WORDS + ("show",)
-    if _has_phrase_or_word(lowered, heuristic_words):
+    if _has_phrase_or_word(lowered, heuristic_words) and not (
+        has_active_clips and not explicit_clip_discovery
+    ):
         return "viral_discovery", "heuristic-fallback"
     return "timeline_edit", "heuristic-fallback"
 
@@ -1312,8 +1350,31 @@ def _enforce_crop_and_zoom_intent(
         k in lowered
         for k in ("reset crop", "uncrop", "full frame", "remove crop", "clear crop", "remove the crop")
     )
+    director_triggers = [
+        tr
+        for tr in ((director_brief or {}).get("situational_triggers") or [])
+        if isinstance(tr, dict)
+        and str(tr.get("action") or "").lower() in {"timed_crop", "crop", "focus", "close_up"}
+    ]
+    existing_timed_crops_tcs = [tc for tc in tool_calls if tc.name == "set_timed_crops"]
+    existing_timed_vc = [
+        tc
+        for tc in tool_calls
+        if tc.name == "set_video_crop"
+        and (tc.arguments or {}).get("start") is not None
+        and (tc.arguments or {}).get("end") is not None
+    ]
     preserve_framing = should_preserve_manual_framing(prompt, project_state)
-    wants_crop = ("crop" in lowered) and not wants_reset_crop and not preserve_framing
+    wants_crop = (
+        (
+            "crop" in lowered
+            or bool(director_triggers)
+            or bool(existing_timed_crops_tcs)
+            or bool(existing_timed_vc)
+        )
+        and not wants_reset_crop
+        and not preserve_framing
+    )
     if preserve_framing:
         wants_reset_crop = False
         tool_calls = [tc for tc in tool_calls if tc.name not in FRAMING_TOOL_NAMES]
@@ -1321,20 +1382,28 @@ def _enforce_crop_and_zoom_intent(
         any(k in lowered for k in ("zoom", "punch in", "punch-in"))
         and not wants_remove_zoom
     )
-    explicit_range_match = re.search(
-        r"\b(?:from|at|between)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?\s*(?:to|and|-)\s*(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?\b",
-        lowered,
-    ) or re.search(
-        r"\b(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\s*(?:to|-)\s*(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?\b",
-        lowered,
+    range_matches = list(
+        re.finditer(
+            r"\b(?:from|at|between)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?\s*(?:to|and|-)\s*(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?\b",
+            lowered,
+        )
+    ) or list(
+        re.finditer(
+            r"\b(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\s*(?:to|-)\s*(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?\b",
+            lowered,
+        )
     )
+    explicit_range_match = range_matches[0] if range_matches else None
     explicit_for_dur_match = re.search(
         r"\bfor\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\b",
         lowered,
     )
     wants_timed_crop = wants_crop and (
-        bool(explicit_range_match or explicit_for_dur_match)
+        bool(range_matches or explicit_for_dur_match)
         or bool(director_brief and director_brief.get("is_timed"))
+        or bool(director_triggers)
+        or bool(existing_timed_crops_tcs)
+        or bool(existing_timed_vc)
         or any(
             p in lowered
             for p in (
@@ -1356,6 +1425,9 @@ def _enforce_crop_and_zoom_intent(
                 "when he",
                 "when she",
                 "when they",
+                "when something",
+                "when someone",
+                "whenever",
                 "during the",
                 "at the reaction",
                 "during reaction",
@@ -1367,8 +1439,10 @@ def _enforce_crop_and_zoom_intent(
 
     if not wants_remove_zoom and not wants_crop and not wants_reset_crop:
         return tool_calls, None
-    if not _is_conditional_split_screen_prompt(prompt):
-        split_intent = parse_split_screen_intent(prompt, project_state)
+    if not wants_timed_crop and not _is_conditional_split_screen_prompt(prompt):
+        split_intent = parse_split_screen_intent(
+            prompt, project_state, director_brief=director_brief
+        )
         if split_intent.get("is_split_request") or split_intent.get("is_followup_panel_update"):
             return tool_calls, None
 
@@ -1382,13 +1456,16 @@ def _enforce_crop_and_zoom_intent(
     playhead = max(0.0, float(project_state.workspaceState.playheadPosition or 0.0))
     active_zooms = list(project_state.tracks.zooms or [])
 
-    intercepted_zoom_args: Optional[Dict[str, Any]] = None
+    intercepted_zoom_args_list: List[Dict[str, Any]] = []
     filtered_calls: List[ToolCallSchema] = []
     for tc in tool_calls:
         if tc.name == "add_zoom_effect" and not wants_add_zoom and (wants_remove_zoom or wants_crop):
-            intercepted_zoom_args = dict(tc.arguments or {})
+            intercepted_zoom_args_list.append(dict(tc.arguments or {}))
             continue
         filtered_calls.append(tc)
+    intercepted_zoom_args: Optional[Dict[str, Any]] = (
+        intercepted_zoom_args_list[-1] if intercepted_zoom_args_list else None
+    )
 
     added_note_parts: List[str] = []
 
@@ -1437,61 +1514,100 @@ def _enforce_crop_and_zoom_intent(
     if not wants_crop:
         return filtered_calls, ("; ".join(added_note_parts) if added_note_parts else None)
 
-    # 3. Resolve best target time window [c_start, c_end] if timed crop is requested
-    def _resolve_crop_time_window() -> Tuple[float, float]:
+    # 3. Resolve target time window(s) [(c_start, c_end), ...] if timed crop is requested
+    def _dedup_windows(raw_wins: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
         max_start = max(0.0, total_tl_dur - 0.5)
-        if explicit_range_match:
-            rs = float(explicit_range_match.group(1))
-            re_t = float(explicit_range_match.group(2))
-            if re_t > rs:
-                s = max(0.0, min(max_start, rs))
-                e = min(total_tl_dur, max(s + 0.5, re_t))
-                return round(s, 2), round(e, 2)
+        cleaned: List[Tuple[float, float]] = []
+        for ws_t, we_t in sorted(raw_wins, key=lambda x: x[0]):
+            s = round(max(0.0, min(max_start, float(ws_t))), 2)
+            e = round(min(total_tl_dur, max(s + 0.5, float(we_t))), 2)
+            if e <= s + 0.2:
+                continue
+            if cleaned and s < cleaned[-1][1] - 0.05:
+                if e <= cleaned[-1][1] + 0.3:
+                    continue
+                s = round(cleaned[-1][1], 2)
+                if e <= s + 0.2:
+                    continue
+            cleaned.append((s, e))
+            if len(cleaned) >= 5:
+                break
+        return cleaned
+
+    def _resolve_crop_time_windows() -> List[Tuple[float, float]]:
+        max_start = max(0.0, total_tl_dur - 0.5)
+        if range_matches:
+            out_r: List[Tuple[float, float]] = []
+            for rm in range_matches:
+                rs = float(rm.group(1))
+                re_t = float(rm.group(2))
+                if re_t > rs:
+                    out_r.append((rs, re_t))
+            if out_r:
+                return _dedup_windows(out_r)
         if explicit_for_dur_match:
             span = max(0.5, min(total_tl_dur, float(explicit_for_dur_match.group(1))))
             s = min(max_start, playhead)
             e = min(total_tl_dur, max(s + 0.5, s + span))
-            return round(s, 2), round(e, 2)
+            return [(round(s, 2), round(e, 2))]
         if visual_plan:
+            vp_wins: List[Tuple[float, float]] = []
             for st in visual_plan.get("planned_steps") or []:
-                if isinstance(st, dict) and st.get("action") in {"set_video_crop", "add_zoom_effect"}:
-                    p = st.get("params") or {}
-                    if p.get("start") is not None and p.get("end") is not None:
-                        s = max(0.0, min(max_start, _to_float(p.get("start"), 0.0)))
-                        e = min(total_tl_dur, max(s + 0.5, _to_float(p.get("end"), s + 3.0)))
-                        return round(s, 2), round(e, 2)
-        if intercepted_zoom_args and intercepted_zoom_args.get("start") is not None:
-            s = max(0.0, min(max_start, _to_float(intercepted_zoom_args.get("start"), 0.0)))
-            e = min(total_tl_dur, max(s + 0.5, _to_float(intercepted_zoom_args.get("end"), s + 3.0)))
-            return round(s, 2), round(e, 2)
+                if not isinstance(st, dict):
+                    continue
+                act = st.get("action")
+                p = st.get("params") or {}
+                if act == "set_timed_crops" and isinstance(p.get("crops"), list):
+                    for cr in p["crops"]:
+                        if isinstance(cr, dict) and cr.get("start") is not None and cr.get("end") is not None:
+                            vp_wins.append((_to_float(cr.get("start"), 0.0), _to_float(cr.get("end"), 3.0)))
+                elif act in {"set_video_crop", "add_zoom_effect"} and p.get("start") is not None and p.get("end") is not None:
+                    vp_wins.append((_to_float(p.get("start"), 0.0), _to_float(p.get("end"), 3.0)))
+            if vp_wins:
+                return _dedup_windows(vp_wins)
+        if intercepted_zoom_args_list:
+            iz_wins = [
+                (_to_float(iz.get("start"), 0.0), _to_float(iz.get("end"), _to_float(iz.get("start"), 0.0) + 3.0))
+                for iz in intercepted_zoom_args_list
+                if iz.get("start") is not None
+            ]
+            if iz_wins:
+                return _dedup_windows(iz_wins)
         if deleted_zoom_obj is not None:
             s = max(0.0, min(max_start, _to_float(deleted_zoom_obj.start, 0.0)))
             e = min(total_tl_dur, max(s + 0.5, _to_float(deleted_zoom_obj.end, s + 3.0)))
-            return round(s, 2), round(e, 2)
+            return [(round(s, 2), round(e, 2))]
         if visual_plan:
             moments = visual_plan.get("detected_moments") or []
             preferred = [
                 m
                 for m in moments
                 if isinstance(m, dict)
-                and m.get("moment_type") in {"funny", "reaction", "punchline", "highlight"}
+                and m.get("moment_type") in {"funny", "reaction", "punchline", "highlight", "action"}
             ] or [m for m in moments if isinstance(m, dict)]
             if preferred:
-                m0 = preferred[0]
-                s = max(0.0, min(max_start, _to_float(m0.get("start"), 0.0)))
-                e = min(total_tl_dur, max(s + 0.5, _to_float(m0.get("end"), s + 3.2)))
-                return round(s, 2), round(e, 2)
+                mom_wins = [
+                    (
+                        _to_float(m.get("start"), 0.0),
+                        _to_float(m.get("end"), _to_float(m.get("start"), 0.0) + 3.2),
+                    )
+                    for m in preferred
+                ]
+                return _dedup_windows(mom_wins)
         if project_state.workspaceState.selectedTimeRange is not None:
             rng = project_state.workspaceState.selectedTimeRange
-            return round(max(0.0, rng.start), 2), round(min(total_tl_dur, max(rng.start + 0.5, rng.end)), 2)
+            return [(round(max(0.0, rng.start), 2), round(min(total_tl_dur, max(rng.start + 0.5, rng.end)), 2))]
         phrase_win = _extract_spoken_phrase_window(prompt, transcript, clips)
         if phrase_win is not None:
             s = max(0.0, phrase_win[0] - 0.1)
             e = min(total_tl_dur, max(s + 2.2, phrase_win[1] + 0.6))
-            return round(s, 2), round(e, 2)
+            return [(round(s, 2), round(e, 2))]
         s = min(max(0.0, total_tl_dur - 2.0), playhead)
         e = min(total_tl_dur, max(s + 1.0, s + 3.5))
-        return round(s, 2), round(e, 2)
+        return [(round(s, 2), round(e, 2))]
+
+    def _resolve_crop_time_window() -> Tuple[float, float]:
+        return _resolve_crop_time_windows()[0]
 
     def _match_visual_subject(subjects_list: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         if not subjects_list:
@@ -1591,8 +1707,6 @@ def _enforce_crop_and_zoom_intent(
             return {"x": 0.0, "y": 0.52, "w": 0.42, "h": 0.48}
         if any(k in lowered for k in ("bottom-right", "bottom right")):
             return {"x": 0.58, "y": 0.52, "w": 0.42, "h": 0.48}
-        if any(k in lowered for k in ("webcam", "facecam", "face cam", "streamer", "creator", "camera", "face")):
-            return {"x": 0.0, "y": 0.0, "w": 0.42, "h": 0.48}
         eff_ar = parse_requested_aspect_ratio(prompt) or project_state.workspaceState.targetAspectRatio
         out_w, out_h = resolve_canvas_dimensions(eff_ar)
         return project_subject_crop_to_panel(
@@ -1605,66 +1719,166 @@ def _enforce_crop_and_zoom_intent(
         )
 
     eff_crop_fit = "contain" if _prompt_requests_contain_fit(prompt) else "cover"
-    existing_crop_tc = next((tc for tc in filtered_calls if tc.name == "set_video_crop"), None)
-    if existing_crop_tc is None:
-        crop_args: Dict[str, Any] = dict(_resolve_crop_box())
-        crop_args["fit_mode"] = eff_crop_fit
-        if wants_timed_crop:
-            cs, ce = _resolve_crop_time_window()
-            crop_args["start"] = cs
-            crop_args["end"] = ce
-            added_note_parts.append(
-                f"Cropped to creator/reaction region ({round(crop_args['w'] * 100)}%x{round(crop_args['h'] * 100)}%) from {cs:.1f}s to {ce:.1f}s"
+    existing_timed_crops_tc = next((tc for tc in filtered_calls if tc.name == "set_timed_crops"), None)
+    existing_crop_tcs = [tc for tc in filtered_calls if tc.name == "set_video_crop"]
+    subjects_vp = [s for s in ((visual_plan or {}).get("subjects") or []) if isinstance(s, dict)]
+    has_visual_crop_source = bool(
+        visual_plan
+        and (
+            any(
+                isinstance(st, dict) and st.get("action") in {"set_video_crop", "set_timed_crops"}
+                for st in (visual_plan.get("planned_steps") or [])
             )
+            or (_match_visual_subject(subjects_vp) is not None if director_brief and director_brief.get("target_subjects") else False)
+            or any(
+                any(
+                    k in str(s.get("label") or "").lower()
+                    for k in ("creator", "face", "webcam", "streamer", "person", "cam", "reaction")
+                )
+                for s in subjects_vp
+            )
+        )
+    )
+
+    if existing_timed_crops_tc is not None:
+        tc_args = dict(existing_timed_crops_tc.arguments or {})
+        raw_crops = [dict(c) for c in (tc_args.get("crops") or []) if isinstance(c, dict)]
+        resolved_box = _resolve_crop_box() if has_visual_crop_source else None
+        updated_crops: List[Dict[str, Any]] = []
+        for c_item in raw_crops:
+            c_copy = dict(c_item)
+            is_full = (
+                _to_float(c_copy.get("x"), 0.0) <= 0.005
+                and _to_float(c_copy.get("y"), 0.0) <= 0.005
+                and _to_float(c_copy.get("w"), 1.0) >= 0.99
+                and _to_float(c_copy.get("h"), 1.0) >= 0.99
+            )
+            if is_full:
+                c_copy.update(resolved_box if resolved_box is not None else _resolve_crop_box())
+            if "fit_mode" not in c_copy and "fitMode" not in c_copy:
+                c_copy["fit_mode"] = eff_crop_fit
+            updated_crops.append(c_copy)
+        if not updated_crops and wants_timed_crop:
+            base_box = _resolve_crop_box()
+            for cs, ce in _resolve_crop_time_windows():
+                updated_crops.append({**base_box, "start": cs, "end": ce, "fit_mode": eff_crop_fit})
+        tc_args["crops"] = updated_crops
+        existing_timed_crops_tc.arguments = tc_args
+        if updated_crops:
+            added_note_parts.append(f"Applied {len(updated_crops)} timed crop region(s)")
+    elif not existing_crop_tcs:
+        base_box = dict(_resolve_crop_box())
+        if wants_timed_crop:
+            wins = _resolve_crop_time_windows()
+            if len(wins) > 1:
+                crops_payload = [
+                    {**base_box, "start": cs, "end": ce, "fit_mode": eff_crop_fit}
+                    for cs, ce in wins
+                ]
+                filtered_calls.append(
+                    ToolCallSchema(
+                        id=f"tc_{uuid.uuid4().hex[:8]}",
+                        name="set_timed_crops",
+                        arguments={"crops": crops_payload},
+                        reason="Applied multi-moment situational timed crops",
+                    )
+                )
+                added_note_parts.append(
+                    f"Applied {len(crops_payload)} situational timed crop region(s)"
+                )
+            else:
+                cs, ce = wins[0]
+                crop_args = {**base_box, "fit_mode": eff_crop_fit, "start": cs, "end": ce}
+                added_note_parts.append(
+                    f"Cropped to subject region ({round(crop_args['w'] * 100)}%x{round(crop_args['h'] * 100)}%) from {cs:.1f}s to {ce:.1f}s"
+                )
+                filtered_calls.append(
+                    ToolCallSchema(
+                        id=f"tc_{uuid.uuid4().hex[:8]}",
+                        name="set_video_crop",
+                        arguments=crop_args,
+                        reason="Applied requested video crop",
+                    )
+                )
         else:
+            crop_args = {**base_box, "fit_mode": eff_crop_fit}
             added_note_parts.append(
                 f"Cropped video frame ({round(crop_args['w'] * 100)}%x{round(crop_args['h'] * 100)}%)"
             )
-        filtered_calls.append(
-            ToolCallSchema(
-                id=f"tc_{uuid.uuid4().hex[:8]}",
-                name="set_video_crop",
-                arguments=crop_args,
-                reason="Applied requested video crop",
+            filtered_calls.append(
+                ToolCallSchema(
+                    id=f"tc_{uuid.uuid4().hex[:8]}",
+                    name="set_video_crop",
+                    arguments=crop_args,
+                    reason="Applied requested video crop",
+                )
             )
-        )
     else:
-        c_args = dict(existing_crop_tc.arguments or {})
-        subjects_vp = [s for s in ((visual_plan or {}).get("subjects") or []) if isinstance(s, dict)]
-        has_visual_crop_source = bool(
-            visual_plan
+        base_box = _resolve_crop_box()
+        if (
+            len(existing_crop_tcs) == 1
+            and wants_timed_crop
             and (
-                any(
-                    isinstance(st, dict) and st.get("action") == "set_video_crop"
-                    for st in (visual_plan.get("planned_steps") or [])
-                )
-                or (_match_visual_subject(subjects_vp) is not None if director_brief and director_brief.get("target_subjects") else False)
-                or any(
-                    any(
-                        k in str(s.get("label") or "").lower()
-                        for k in ("creator", "face", "webcam", "streamer", "person", "cam", "reaction")
-                    )
-                    for s in subjects_vp
-                )
+                (existing_crop_tcs[0].arguments or {}).get("start") is None
+                or (existing_crop_tcs[0].arguments or {}).get("end") is None
             )
-        )
-        # Prefer visually-measured Stage 1 crop coordinates over text-only Stage 2 LLM guesses,
-        # and also fix accidental full-frame boxes.
-        if has_visual_crop_source or (
-            _to_float(c_args.get("x"), 0.0) <= 0.005
-            and _to_float(c_args.get("y"), 0.0) <= 0.005
-            and _to_float(c_args.get("w"), 1.0) >= 0.99
-            and _to_float(c_args.get("h"), 1.0) >= 0.99
         ):
-            c_args.update(_resolve_crop_box())
-        if wants_timed_crop and (c_args.get("start") is None or c_args.get("end") is None):
-            cs, ce = _resolve_crop_time_window()
-            c_args["start"] = cs
-            c_args["end"] = ce
-            added_note_parts.append(f"Timed crop active from {cs:.1f}s to {ce:.1f}s")
-        if "fit_mode" not in c_args and "fitMode" not in c_args:
-            c_args["fit_mode"] = eff_crop_fit
-        existing_crop_tc.arguments = c_args
+            wins = _resolve_crop_time_windows()
+            c_args0 = dict(existing_crop_tcs[0].arguments or {})
+            is_full0 = (
+                _to_float(c_args0.get("x"), 0.0) <= 0.005
+                and _to_float(c_args0.get("y"), 0.0) <= 0.005
+                and _to_float(c_args0.get("w"), 1.0) >= 0.99
+                and _to_float(c_args0.get("h"), 1.0) >= 0.99
+            )
+            if has_visual_crop_source or is_full0:
+                c_args0.update(base_box)
+            fit0 = str(c_args0.get("fit_mode") or c_args0.get("fitMode") or eff_crop_fit)
+            if len(wins) > 1:
+                box0 = {
+                    "x": _to_float(c_args0.get("x"), base_box["x"]),
+                    "y": _to_float(c_args0.get("y"), base_box["y"]),
+                    "w": _to_float(c_args0.get("w"), base_box["w"]),
+                    "h": _to_float(c_args0.get("h"), base_box["h"]),
+                }
+                crops_payload = [
+                    {**box0, "start": cs, "end": ce, "fit_mode": fit0}
+                    for cs, ce in wins
+                ]
+                filtered_calls = [tc for tc in filtered_calls if tc is not existing_crop_tcs[0]]
+                filtered_calls.append(
+                    ToolCallSchema(
+                        id=f"tc_{uuid.uuid4().hex[:8]}",
+                        name="set_timed_crops",
+                        arguments={"crops": crops_payload},
+                        reason="Expanded timed crop across all detected situational moments",
+                    )
+                )
+                added_note_parts.append(
+                    f"Timed crops active across {len(crops_payload)} moment(s)"
+                )
+            else:
+                cs, ce = wins[0]
+                c_args0["start"] = cs
+                c_args0["end"] = ce
+                c_args0.setdefault("fit_mode", fit0)
+                existing_crop_tcs[0].arguments = c_args0
+                added_note_parts.append(f"Timed crop active from {cs:.1f}s to {ce:.1f}s")
+        else:
+            multi_timed = len(existing_crop_tcs) > 1
+            for crop_tc in existing_crop_tcs:
+                c_args = dict(crop_tc.arguments or {})
+                is_full = (
+                    _to_float(c_args.get("x"), 0.0) <= 0.005
+                    and _to_float(c_args.get("y"), 0.0) <= 0.005
+                    and _to_float(c_args.get("w"), 1.0) >= 0.99
+                    and _to_float(c_args.get("h"), 1.0) >= 0.99
+                )
+                if is_full or (has_visual_crop_source and not multi_timed):
+                    c_args.update(base_box)
+                if "fit_mode" not in c_args and "fitMode" not in c_args:
+                    c_args["fit_mode"] = eff_crop_fit
+                crop_tc.arguments = c_args
 
     return filtered_calls, ("; ".join(added_note_parts) if added_note_parts else None)
 
@@ -4116,16 +4330,98 @@ def _sanitize_director_brief(raw: Dict[str, Any], fallback_prompt: str) -> Dict[
     if isinstance(raw_targets, list):
         targets = [str(t).strip()[:80] for t in raw_targets if str(t).strip()][:5]
 
+    split_panels: Optional[Dict[str, Any]] = None
+    raw_sp = raw.get("split_panels")
+    if isinstance(raw_sp, dict) and (
+        raw_sp.get("enabled")
+        or raw_sp.get("disable")
+        or raw_sp.get("swap")
+        or raw_sp.get("is_followup_panel_update")
+    ):
+        raw_mode = str(raw_sp.get("mode") or "vertical_stack").strip().lower()
+        norm_mode = (
+            "horizontal"
+            if raw_mode in {"horizontal", "side_by_side", "side-by-side", "left_right", "left-right"}
+            else "vertical_stack"
+        )
+        try:
+            top_ratio = max(0.25, min(0.75, float(raw_sp.get("top_ratio") or 0.5)))
+        except (TypeError, ValueError):
+            top_ratio = 0.5
+
+        def _norm_dir_panel(p_raw: Any) -> Dict[str, Any]:
+            if not isinstance(p_raw, dict):
+                return {"mentioned": False, "target": "", "crop_enabled": False, "source_hint": "primary", "volume": 1.0}
+            crop_en = bool(p_raw.get("crop_enabled", False))
+            target_txt = str(p_raw.get("target") or "").strip()[:100]
+            src_hint = str(p_raw.get("source_hint") or p_raw.get("source_id") or "primary").strip()[:80]
+            vol_raw = p_raw.get("volume")
+            try:
+                vol = max(0.0, min(2.0, float(vol_raw))) if vol_raw is not None else None
+            except (TypeError, ValueError):
+                vol = None
+            return {
+                "mentioned": bool(p_raw.get("mentioned", bool(target_txt or src_hint != "primary" or crop_en))),
+                "target": target_txt,
+                "crop_enabled": crop_en,
+                "source_hint": src_hint,
+                "volume": vol,
+            }
+
+        top_key_src = raw_sp.get("top") or raw_sp.get("left")
+        bot_key_src = raw_sp.get("bottom") or raw_sp.get("right")
+        split_panels = {
+            "enabled": bool(raw_sp.get("enabled", True)),
+            "disable": bool(raw_sp.get("disable", False)),
+            "swap": bool(raw_sp.get("swap", False)),
+            "is_followup_panel_update": bool(raw_sp.get("is_followup_panel_update", False)),
+            "target_panel": str(raw_sp.get("target_panel") or "").strip().lower() or None,
+            "mode": norm_mode,
+            "top_ratio": round(top_ratio, 2),
+            "top": _norm_dir_panel(top_key_src),
+            "bottom": _norm_dir_panel(bot_key_src),
+        }
+
+    valid_trig_actions = {"timed_crop", "zoom", "slow_mo", "sfx", "mute", "duck", "caption", "drawing"}
+    situational_triggers: List[Dict[str, str]] = []
+    for tr in raw.get("situational_triggers") or []:
+        if not isinstance(tr, dict):
+            continue
+        trig_txt = str(tr.get("trigger") or "").strip()[:160]
+        targ_txt = str(tr.get("target") or "").strip()[:100]
+        act_txt = str(tr.get("action") or "timed_crop").strip().lower()
+        if act_txt in {"crop", "focus", "close_up", "closeup"}:
+            act_txt = "timed_crop"
+        elif act_txt not in valid_trig_actions:
+            act_txt = "timed_crop"
+        if trig_txt or targ_txt:
+            situational_triggers.append(
+                {"trigger": trig_txt, "target": targ_txt, "action": act_txt}
+            )
+        if len(situational_triggers) >= 6:
+            break
+
+    has_timed_crop_trig = any(t["action"] == "timed_crop" for t in situational_triggers)
+    is_timed = bool(raw.get("is_timed", False)) or has_timed_crop_trig
+    needs_vision = bool(raw.get("needs_vision", True)) or has_timed_crop_trig
+    if has_timed_crop_trig:
+        vision_mode = "raw_source"
+        for t in situational_triggers:
+            if t["action"] == "timed_crop" and t["target"] and t["target"] not in targets:
+                targets.append(t["target"][:80])
+
     return {
         "route": route,
-        "needs_vision": bool(raw.get("needs_vision", True)),
+        "needs_vision": needs_vision,
         "vision_mode": vision_mode,
-        "target_subjects": targets,
-        "is_timed": bool(raw.get("is_timed", False)),
+        "target_subjects": targets[:5],
+        "is_timed": is_timed,
         "time_hint": str(raw.get("time_hint") or "").strip()[:160],
         "is_pure_visual": bool(raw.get("is_pure_visual", False)),
         "vision_brief": str(raw.get("vision_brief") or fallback_prompt).strip()[:500],
         "tool_brief": str(raw.get("tool_brief") or fallback_prompt).strip()[:600],
+        "split_panels": split_panels,
+        "situational_triggers": situational_triggers,
     }
 
 
@@ -4134,12 +4430,14 @@ def _run_ai_director(
     project_state: ProjectState,
     history: List[Dict[str, str]],
     transcript: Optional[Dict[str, Any]],
+    lightweight: bool = False,
 ) -> Optional[Tuple[Dict[str, Any], str]]:
     """
-    Stage 0 (Deep Think AI Director):
-    Understands ANY natural user wording (objects, HUDs, pets, reactions, slang, multi-step
-    edits) and outputs a structured PromptBrief so downstream Stage 1 Vision and Stage 2 Tools
-    know exactly what to look for without relying on hardcoded keywords.
+    Stage 0 (Always-on Structured Intent Parser / Deep Think AI Director):
+    Understands ANY natural user wording (objects, HUDs, pets, reactions, split-screen panels,
+    situational triggers, slang, multi-step edits) and outputs a structured PromptBrief so
+    downstream Stage 1 Vision and Stage 2 Tools do not rely on brittle phrase matching.
+    Returns None immediately (0ms) when no AI provider keys are configured.
     """
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -4150,32 +4448,45 @@ def _run_ai_director(
         return None
 
     tl_preview = _format_timeline_transcript_for_llm(
-        transcript, project_state.tracks.clips, max_segments=20, max_chars=1800
+        transcript,
+        project_state.tracks.clips,
+        max_segments=10 if lightweight else 20,
+        max_chars=700 if lightweight else 1800,
     )
     director_system = (
-        "You are Stage 0 (AI Director) for a video editing pipeline.\n"
-        "Your job is to deeply understand what the user REALLY wants from their natural wording, "
-        "slang, typos, or chat history, and emit a clean JSON brief for Vision (Stage 1) and Tool Execution (Stage 2).\n"
+        "You are Stage 0 (Structured Intent Parser & AI Director) for a video editing pipeline.\n"
+        "Understand what the user REALLY wants from natural wording, slang, or chat history, and emit JSON for Vision (Stage 1) and Tools (Stage 2).\n"
+        "- ROUTE RULE: If active clips are already on the timeline (>0 clips), ANY request to edit, focus/crop on a subject, react to moments, or change layout on the clip is \"timeline_edit\" (use \"viral_discovery\" ONLY when explicitly asked to find/isolate new clips from the full VOD).\n"
+        "- SPLIT PANELS RULE: For 2-panel split layouts, set `split_panels`: use `mode: \"vertical_stack\"` for top/bottom or `\"horizontal\"` for left/right / side-by-side (place left panel in `top` and right panel in `bottom`). Set `crop_enabled: false` when a panel should show the full/uncropped original or secondary video, and `crop_enabled: true` when a panel crops onto a named subject/object. Otherwise `split_panels: null`.\n"
+        "- SITUATIONAL TRIGGERS RULE: For conditional or moment-driven requests (e.g. 'focus on his face when something shocking happens', 'slow-mo on fail', 'mute profanity'), list EVERY trigger in `situational_triggers` with `action: \"timed_crop\" | \"zoom\" | \"slow_mo\" | \"sfx\" | \"mute\" | \"duck\" | \"caption\" | \"drawing\"`.\n"
         "Output VALID JSON ONLY (no markdown fences) matching:\n"
         "{\n"
         '  "route": "timeline_edit" | "viral_discovery" | "reference_style" | "describe_only",\n'
-        '  "needs_vision": boolean (true if the edit requires seeing what/where things are in the video frames — e.g. crop onto any subject/face/object/HUD, zoom onto a visible subject/reaction, draw arrow/circle on an object, describe video, smart visual SFX placement, or writing an intro teaser caption describing what happens visually; false ONLY for pure transcript/caption-style/audio/speed/ratio commands),\n'
+        '  "needs_vision": boolean (true if the edit requires seeing what/where things are in the video frames; false ONLY for pure transcript/caption-style/audio/speed/ratio commands),\n'
         '  "vision_mode": "raw_source" | "target_canvas" ("raw_source" whenever cropping to an object/subject so coordinates match the unpadded source; "target_canvas" for zooms, drawings, or viewing),\n'
-        '  "target_subjects": ["exact objects/people/regions user wants targeted, e.g. streamer face, boss health bar, red ferrari, dog"],\n'
-        '  "is_timed": boolean (true if user wants the effect briefly/temporarily/during a reaction or timestamp window),\n'
+        '  "target_subjects": ["exact objects/people/regions user wants targeted"],\n'
+        '  "is_timed": boolean (true if user wants the effect briefly/temporarily/during reactions or timestamp windows),\n'
         '  "time_hint": "when it should start/end or what reaction/event triggers it",\n'
         '  "is_pure_visual": boolean,\n'
-        '  "vision_brief": "Clear step-by-step instruction telling Stage 1 Vision what to spot and return boxes/timestamps for",\n'
-        '  "tool_brief": "Clear normalized summary of all timeline edits Stage 2 should apply (if user asks for an opening intro/teaser caption explaining what will happen, instruct Stage 2 to call add_caption at clips[0].sourceStart with kind=\'intro_hook\' and concise TTS-ready text; if user asks for spoken Text-to-Speech / TTS / voiceover, instruct Stage 2 to call generate_voiceover)"\n'
+        '  "split_panels": null | {"enabled": true, "disable": false, "swap": false, "is_followup_panel_update": false, "target_panel": null, "mode": "vertical_stack"|"horizontal", "top_ratio": 0.5, "top": {"target": "...", "crop_enabled": boolean, "source_hint": "primary"|"secondary name/id", "volume": 1.0}, "bottom": {"target": "...", "crop_enabled": boolean, "source_hint": "primary"|"secondary name/id", "volume": 1.0}},\n'
+        '  "situational_triggers": [{"trigger": "when something shocking happens", "target": "his face", "action": "timed_crop"}],\n'
+        '  "vision_brief": "Clear instruction telling Stage 1 Vision what to spot and return boxes/timestamps for",\n'
+        '  "tool_brief": "Clear normalized summary of all timeline edits Stage 2 should apply (if user asks for an opening intro/teaser caption, instruct Stage 2 to call add_caption at clips[0].sourceStart with kind=\'intro_hook\'; if user asks for spoken TTS/voiceover, instruct Stage 2 to call generate_voiceover)"\n'
         "}"
     )
+    sec_vids_summary = [
+        {"id": sv.id, "name": sv.name} for sv in (project_state.secondaryVideos or [])[:6]
+    ]
     user_payload = (
         f"Project Context:\n"
+        f"- Active Clips Count: {len(project_state.tracks.clips or [])}\n"
+        f"- Attached Secondary Videos: {json.dumps(sec_vids_summary)}\n"
         f"- Target Aspect Ratio: {project_state.workspaceState.targetAspectRatio}\n"
+        f"- Active Split Screen: {project_state.workspaceState.splitScreen.model_dump_json() if project_state.workspaceState.splitScreen else 'None'}\n"
         f"- Active Crop: {project_state.workspaceState.crop.model_dump_json() if project_state.workspaceState.crop else 'None'}\n"
         f"- Active Zooms: {len(project_state.tracks.zooms)} | Active Captions: {len(project_state.tracks.captions)}\n"
         f"- Playhead (TL): {project_state.workspaceState.playheadPosition:.2f}s\n"
-        f"- Recent Chat History: {json.dumps(history[-4:])}\n"
+        f"- Recent Chat History: {json.dumps(history[-2:] if lightweight else history[-4:])}\n"
         f"- Transcript Snippet:\n{tl_preview}\n\n"
         f"Current User Request: {prompt}"
     )
@@ -4193,8 +4504,8 @@ def _run_ai_director(
 
     cands: List[Dict[str, Any]] = []
     if has_groq:
-        g_client = Groq(api_key=groq_key, timeout=16.0)
-        for g_id in get_tool_models_chain()[:2]:
+        g_client = Groq(api_key=groq_key, timeout=5.5 if lightweight else 16.0)
+        for g_id in get_tool_models_chain()[: (1 if lightweight else 2)]:
             def _run_g(m_id: str = g_id) -> Dict[str, Any]:
                 comp = g_client.chat.completions.create(
                     model=m_id,
@@ -4203,12 +4514,13 @@ def _run_ai_director(
                         {"role": "user", "content": user_payload},
                     ],
                     temperature=0.1,
+                    max_tokens=700 if lightweight else 1200,
                 )
                 return _parse_brief(str(comp.choices[0].message.content or ""))
             cands.append({"provider": "groq", "model": g_id, "fn": _run_g})
 
-    if has_nvidia:
-        for nv_id in get_nvidia_fast_models_chain()[:2]:
+    if has_nvidia and not (lightweight and has_groq):
+        for nv_id in get_nvidia_fast_models_chain()[: (1 if lightweight else 2)]:
             def _run_nv(m_id: str = nv_id) -> Dict[str, Any]:
                 raw = call_nvidia_chat(
                     model_id=m_id,
@@ -4217,8 +4529,8 @@ def _run_ai_director(
                         {"role": "user", "content": user_payload},
                     ],
                     temperature=0.1,
-                    max_tokens=1600,
-                    timeout=20.0,
+                    max_tokens=700 if lightweight else 1600,
+                    timeout=7.0 if lightweight else 20.0,
                 )
                 return _parse_brief(raw)
             cands.append({"provider": "nvidia", "model": nv_id, "fn": _run_nv})
@@ -4227,7 +4539,8 @@ def _run_ai_director(
         for gem_id in get_gemini_models_chain()[:1]:
             def _run_gem(m_id: str = gem_id) -> Dict[str, Any]:
                 client = genai.Client(
-                    api_key=gemini_key, http_options=types.HttpOptions(timeout=30000)
+                    api_key=gemini_key,
+                    http_options=types.HttpOptions(timeout=8000 if lightweight else 30000),
                 )
                 resp = client.models.generate_content(
                     model=m_id,
@@ -4247,9 +4560,9 @@ def _run_ai_director(
         brief, winner = race_ai_candidates(
             cands,
             validate_fn=lambda b: b if isinstance(b, dict) and "tool_brief" in b else None,
-            label="ai_director",
-            max_workers=3,
-            per_race_timeout=24.0,
+            label="ai_director_lite" if lightweight else "ai_director",
+            max_workers=2 if lightweight else 3,
+            per_race_timeout=7.5 if lightweight else 24.0,
             hedge_delay_sec=0.0,
         )
         return brief, f"{winner['provider']}:{winner['model']}"
@@ -5624,10 +5937,14 @@ def _extract_panel_crop_target_query(clause: str) -> str:
 def parse_split_screen_intent(
     prompt: str,
     project_state: ProjectState,
+    director_brief: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Dynamically parses 2-panel multi-source split-screen intent from a user prompt:
+    Dynamically parses 2-panel multi-source split-screen intent from a user prompt
+    (preferring Stage 0 structured `split_panels` when available, with deterministic
+    offline fallback):
     - Single-shot dual-panel cropping (top cropped, bottom cropped, or both cropped)
+    - Top/bottom (`vertical_stack`) and left/right (`horizontal`) orientations
     - Same-video 1 cropped + 1 full original video
     - Two-video combine (primary + secondary video, cropped or uncropped)
     - Follow-up single-panel patch when split-screen is already active ('crop the bottom too')
@@ -5643,6 +5960,64 @@ def parse_split_screen_intent(
 
     if _is_conditional_split_screen_prompt(prompt):
         return {"is_split_request": False, "is_followup_panel_update": False, "needs_vision": True}
+
+    dir_sp = (director_brief or {}).get("split_panels")
+    if isinstance(dir_sp, dict):
+        if dir_sp.get("disable"):
+            return {
+                "is_split_request": True,
+                "disable": True,
+                "is_followup_panel_update": False,
+                "needs_vision": False,
+            }
+        if dir_sp.get("swap") and split_active:
+            return {
+                "is_split_request": True,
+                "swap": True,
+                "is_followup_panel_update": False,
+                "needs_vision": False,
+            }
+
+        def _panel_from_dir(p_dict: Dict[str, Any], default_query: str = "primary subject") -> Dict[str, Any]:
+            src_hint = str(p_dict.get("source_hint") or "primary")
+            resolved_sec = _resolve_secondary_source_id(src_hint, project_state)
+            src_id = resolved_sec or ("primary" if src_hint.lower() in {"primary", "", "main", "original"} else "primary")
+            crop_en = bool(p_dict.get("crop_enabled", False))
+            target_q = str(p_dict.get("target") or "").strip() or default_query
+            vol = p_dict.get("volume")
+            if vol is None:
+                vol = 1.0 if src_id == "primary" else 0.0
+            return {
+                "mentioned": bool(p_dict.get("mentioned", True)),
+                "source_id": src_id,
+                "crop_enabled": crop_en,
+                "query": target_q if crop_en else "",
+                "volume": float(vol),
+            }
+
+        if dir_sp.get("is_followup_panel_update") and split_active:
+            t_key = "top" if str(dir_sp.get("target_panel") or "bottom") in {"top", "left"} else "bottom"
+            p_raw = dir_sp.get(t_key) or {}
+            p_conv = _panel_from_dir(p_raw)
+            return {
+                "is_split_request": True,
+                "is_followup_panel_update": True,
+                "target_panel": t_key,
+                "needs_vision": bool(p_conv["crop_enabled"]),
+                t_key: p_conv,
+            }
+        if dir_sp.get("enabled", True):
+            top_conv = _panel_from_dir(dir_sp.get("top") or {})
+            bot_conv = _panel_from_dir(dir_sp.get("bottom") or {})
+            return {
+                "is_split_request": True,
+                "is_followup_panel_update": False,
+                "mode": dir_sp.get("mode", "vertical_stack"),
+                "top_ratio": float(dir_sp.get("top_ratio", 0.5)),
+                "top": top_conv,
+                "bottom": bot_conv,
+                "needs_vision": bool(top_conv["crop_enabled"] or bot_conv["crop_enabled"]),
+            }
 
     wants_disable = bool(
         re.search(
@@ -5669,8 +6044,8 @@ def parse_split_screen_intent(
             "needs_vision": False,
         }
 
-    mentions_top = bool(re.search(r"\b(?:top|upper)\b", low))
-    mentions_bottom = bool(re.search(r"\b(?:bottom|lower)\b", low))
+    mentions_top = bool(re.search(r"\b(?:top|upper|left)\b", low))
+    mentions_bottom = bool(re.search(r"\b(?:bottom|lower|right)\b", low))
     mentions_both_crop = bool(
         re.search(r"\bcrop\s+both\b|\bboth\s+(?:panels?\s+)?crop|\bcombine\s+and\s+crop\s+both\b", low)
     )
@@ -5723,7 +6098,14 @@ def parse_split_screen_intent(
     if not is_explicit_split:
         return {"is_split_request": False, "is_followup_panel_update": False, "needs_vision": False}
 
-    mode = "horizontal" if any(k in low for k in ("side by side", "side-by-side", "left and right")) else "vertical_stack"
+    mode = (
+        "horizontal"
+        if (
+            any(k in low for k in ("side by side", "side-by-side", "left and right", "horizontal split"))
+            or (bool(re.search(r"\bleft\b", low)) and bool(re.search(r"\bright\b", low)) and not bool(re.search(r"\b(?:top|bottom|upper|lower)\b", low)))
+        )
+        else "vertical_stack"
+    )
 
     # Build panel clauses safely across structured multi-line prompts AND inline comma/and prompts
     sections = parse_structured_prompt(prompt)
@@ -5869,7 +6251,20 @@ def _resolve_panel_crop_box(
             pc_tokens = set(re.findall(r"[a-z0-9]+", pc_label))
             pc_overlap = len(expanded_tokens & pc_tokens) if expanded_tokens else 1
             pc_area = norm_pc["w"] * norm_pc["h"]
-            pc_is_loose = norm_pc["w"] >= 0.78 or pc_area >= 0.55
+            main_scene_tokens = {
+                "gameplay", "game", "action", "scene", "main", "screen", "stage",
+                "background", "world", "video", "arena", "field", "court", "match",
+                "desktop", "browser", "slide", "presentation", "content", "footage",
+            }
+            tight_subject_tokens = {
+                "webcam", "facecam", "face", "hud", "minimap", "health", "logo",
+                "chat", "speaker", "creator", "streamer", "person", "man", "woman", "portrait",
+            }
+            is_main_scene_query = bool(
+                (expanded_tokens & main_scene_tokens)
+                and not (expanded_tokens & tight_subject_tokens)
+            )
+            pc_is_loose = (not is_main_scene_query) and (norm_pc["w"] >= 0.78 or pc_area >= 0.55)
             better_subject_exists = False
             if subjects and ((expanded_tokens and pc_label and pc_overlap == 0) or pc_is_loose):
                 for sub in subjects:
@@ -6316,6 +6711,7 @@ def build_grounded_edit_plan(
     tool_calls: List[ToolCallSchema],
     transcript: Optional[Dict[str, Any]] = None,
     visual_plan: Optional[Dict[str, Any]] = None,
+    director_brief: Optional[Dict[str, Any]] = None,
 ) -> Tuple[EditPlan, List[ToolCallSchema]]:
     """
     Builds a validated EditPlan separating global_settings, grounded situational_rules,
@@ -6330,7 +6726,7 @@ def build_grounded_edit_plan(
     split_intent = (
         {"is_split_request": False, "is_followup_panel_update": False, "needs_vision": False}
         if preserve_framing
-        else parse_split_screen_intent(prompt, project_state)
+        else parse_split_screen_intent(prompt, project_state, director_brief=director_brief)
     )
     layout_mode: str = "auto"
     if preserve_framing:
@@ -6602,7 +6998,18 @@ def build_grounded_edit_plan(
             start=cur_ss.start,
             end=cur_ss.end,
         )
-        working_calls = [tc for tc in working_calls if tc.name not in {"set_split_screen", "update_split_panel", "set_video_crop"}]
+        def _is_untimed_crop_tc(tc: ToolCallSchema) -> bool:
+            if tc.name != "set_video_crop":
+                return False
+            a = tc.arguments or {}
+            return a.get("start") is None or a.get("end") is None
+
+        working_calls = [
+            tc
+            for tc in working_calls
+            if tc.name not in {"set_split_screen", "update_split_panel"}
+            and not _is_untimed_crop_tc(tc)
+        ]
         working_calls.append(
             ToolCallSchema(
                 id=f"tc_{uuid.uuid4().hex[:8]}",
@@ -6710,7 +7117,18 @@ def build_grounded_edit_plan(
         )
         if not is_overlapping_split_layout(candidate_split, strict=False, max_iou=0.80):
             split_layout = candidate_split
-            working_calls = [tc for tc in working_calls if tc.name not in {"set_split_screen", "update_split_panel", "set_video_crop"}]
+            working_calls = [
+                tc
+                for tc in working_calls
+                if tc.name not in {"set_split_screen", "update_split_panel"}
+                and not (
+                    tc.name == "set_video_crop"
+                    and (
+                        (tc.arguments or {}).get("start") is None
+                        or (tc.arguments or {}).get("end") is None
+                    )
+                )
+            ]
             working_calls.append(
                 ToolCallSchema(
                     id=f"tc_{uuid.uuid4().hex[:8]}",
@@ -6821,6 +7239,22 @@ def build_grounded_edit_plan(
     if not preserve_framing and effective_aspect in {"9:16", "1:1"} and not _prompt_requests_contain_fit(prompt):
         out_w_sc, out_h_sc = resolve_canvas_dimensions(effective_aspect)
         for tc in working_calls:
+            if tc.name == "set_timed_crops" and isinstance(tc.arguments, dict) and isinstance(tc.arguments.get("crops"), list):
+                next_tc_list: List[Dict[str, Any]] = []
+                for c_item in tc.arguments["crops"]:
+                    if not isinstance(c_item, dict):
+                        continue
+                    c_copy = dict(c_item)
+                    cx = _to_float(c_copy.get("x"), 0.0)
+                    cy = _to_float(c_copy.get("y"), 0.0)
+                    cw = _to_float(c_copy.get("w"), 1.0)
+                    ch = _to_float(c_copy.get("h"), 1.0)
+                    raw_fit = str(c_copy.get("fit_mode") or c_copy.get("fitMode") or "").lower()
+                    if not (cx <= 0.005 and cy <= 0.005 and cw >= 0.99 and ch >= 0.99 and raw_fit == "contain"):
+                        c_copy["fit_mode"] = "cover"
+                    next_tc_list.append(c_copy)
+                tc.arguments = {**tc.arguments, "crops": next_tc_list}
+                continue
             if tc.name != "set_video_crop" or not isinstance(tc.arguments, dict):
                 continue
             c_args = dict(tc.arguments)
@@ -7037,20 +7471,38 @@ def process_ai_edit(
 
     director_brief: Optional[Dict[str, Any]] = None
     director_model: Optional[str] = None
-    if deep_think:
-        dir_res = _run_ai_director(prompt, project_state, history or [], transcript)
-        if dir_res is not None:
-            director_brief, director_model = dir_res
+    dir_res = _run_ai_director(
+        prompt,
+        project_state,
+        history or [],
+        transcript,
+        lightweight=not deep_think,
+    )
+    if dir_res is not None:
+        director_brief, director_model = dir_res
 
     if director_brief is not None:
-        intent = (
-            "viral_discovery"
-            if director_brief.get("route") == "viral_discovery"
-            else "timeline_edit"
+        raw_route = director_brief.get("route")
+        has_active_clips_now = bool(project_state.tracks.clips or [])
+        explicit_vod_disc = bool(
+            re.search(
+                r"\b(?:top\s+\d+|isolate|clip\s+the|make\s+a\s+short|create\s+a\s+short|"
+                r"from\s+the\s+(?:full\s+)?(?:vod|video|stream)|(?:viral|highlight)\s+clips?)\b",
+                prompt.lower(),
+            )
         )
+        if (
+            raw_route == "viral_discovery"
+            and has_active_clips_now
+            and (director_brief.get("situational_triggers") or director_brief.get("split_panels"))
+            and not explicit_vod_disc
+        ):
+            intent = "timeline_edit"
+        else:
+            intent = "viral_discovery" if raw_route == "viral_discovery" else "timeline_edit"
         router_used = f"director:{director_model}"
     else:
-        intent, router_used = _classify_prompt_intent_with_ai(prompt)
+        intent, router_used = _classify_prompt_intent_with_ai(prompt, project_state=project_state)
     print(f"[AI Edit] intent={intent} ({router_used}) deep_think={deep_think}", flush=True)
 
     visual_plan_ref: Optional[Dict[str, Any]] = None
@@ -7068,6 +7520,7 @@ def process_ai_edit(
             tool_calls=res.tool_calls,
             transcript=transcript,
             visual_plan=visual_plan_ref,
+            director_brief=director_brief,
         )
         if not parse_tts_intent(prompt)["enabled"]:
             res.generated_assets = []
@@ -7087,7 +7540,9 @@ def process_ai_edit(
         res.qa_report = qa_report.model_dump()
         return res
 
-    split_intent_for_vision = parse_split_screen_intent(prompt, project_state)
+    split_intent_for_vision = parse_split_screen_intent(
+        prompt, project_state, director_brief=director_brief
+    )
 
     if intent == "viral_discovery":
         if split_intent_for_vision.get("needs_vision") and project_state.tracks.clips:
@@ -7134,12 +7589,13 @@ def process_ai_edit(
 
     visual_plan: Optional[Dict[str, Any]] = None
     planner_model: Optional[str] = None
+    preserve_framing_main = should_preserve_manual_framing(prompt, project_state)
     run_vision = (
-        bool(director_brief.get("needs_vision"))
-        if director_brief is not None
-        else (
-            should_use_visual_planner(prompt, project_state)
-            or bool(split_intent_for_vision.get("needs_vision"))
+        should_use_visual_planner(prompt, project_state)
+        or bool(split_intent_for_vision.get("needs_vision"))
+        or (
+            bool(director_brief is not None and director_brief.get("needs_vision"))
+            and (deep_think or not preserve_framing_main)
         )
     )
     if run_vision and project_state.tracks.clips:

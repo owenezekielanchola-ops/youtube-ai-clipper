@@ -445,15 +445,16 @@ def select_qa_timestamps(
         mid_cap = caps[len(caps) // 2]
         _add((mid_cap.start + mid_cap.end) * 0.5, "mid_caption")
 
-    # 3. Timed crop
+    # 3. Timed crop(s)
     timed_crops = [
         tc
         for tc in (project_state.workspaceState.timedCrops or [])
-        if tc.start is not None and tc.end is not None
+        if tc.start is not None and tc.end is not None and tc.end > tc.start
     ]
     if timed_crops:
-        tc0 = timed_crops[0]
-        _add((float(tc0.start or 0.0) + float(tc0.end or 1.0)) * 0.5, "timed_crop")
+        for tc_idx, tc_item in enumerate(timed_crops[:2]):
+            lbl = "timed_crop" if tc_idx == 0 else f"timed_crop_{tc_idx + 1}"
+            _add((float(tc_item.start or 0.0) + float(tc_item.end or 1.0)) * 0.5, lbl)
     elif (
         project_state.workspaceState.crop is not None
         and project_state.workspaceState.crop.start is not None
@@ -2024,7 +2025,39 @@ def build_critic_contact_sheet_command(
         )
         tile_scale = "scale=360:-2:force_original_aspect_ratio=decrease:force_divisible_by=2"
 
-        if split_enabled and ss is not None:
+        active_timed_crop = None
+        for tc_item in reversed(preview_state.workspaceState.timedCrops or []):
+            if (
+                tc_item.start is not None
+                and tc_item.end is not None
+                and tc_item.end > tc_item.start
+                and tc_item.start <= tl_t <= tc_item.end
+            ):
+                active_timed_crop = tc_item
+                break
+        if active_timed_crop is None:
+            base_c = preview_state.workspaceState.crop
+            if (
+                base_c is not None
+                and base_c.start is not None
+                and base_c.end is not None
+                and base_c.end > base_c.start
+                and base_c.start <= tl_t <= base_c.end
+            ):
+                active_timed_crop = base_c
+
+        split_active_at_t = bool(
+            split_enabled
+            and ss is not None
+            and (ss.start is None or ss.end is None or (ss.start <= tl_t <= ss.end))
+        )
+
+        if active_timed_crop is not None:
+            c_chain = _build_crop_scale_chain(full_w, full_h, active_timed_crop, default_fit="contain")
+            filter_parts.append(
+                f"[{prim_idx}:v]{c_chain},setsar=1{ass_chain},{tile_scale}[v{f_idx}]"
+            )
+        elif split_active_at_t and ss is not None:
             top_ratio = max(0.15, min(0.85, float(ss.topRatio)))
             is_horiz = getattr(ss, "mode", "vertical_stack") == "horizontal"
             top_sid, _, _ = get_split_panel_spec(ss, "top")
@@ -2069,11 +2102,17 @@ def build_critic_contact_sheet_command(
                     f"[_pt{f_idx}][_pb{f_idx}]{stack_f},setsar=1{ass_chain},{tile_scale}[v{f_idx}]"
                 )
         else:
-            active_crop = preview_state.workspaceState.crop
-            for tc_item in preview_state.workspaceState.timedCrops or []:
-                if tc_item.start is not None and tc_item.end is not None and tc_item.start <= tl_t <= tc_item.end:
-                    active_crop = tc_item
-                    break
+            base_c = preview_state.workspaceState.crop
+            active_crop = (
+                base_c
+                if base_c is not None
+                and (
+                    base_c.start is None
+                    or base_c.end is None
+                    or (base_c.start <= tl_t <= base_c.end)
+                )
+                else None
+            )
             c_chain = _build_crop_scale_chain(full_w, full_h, active_crop, default_fit="contain")
             filter_parts.append(
                 f"[{prim_idx}:v]{c_chain},setsar=1{ass_chain},{tile_scale}[v{f_idx}]"
@@ -2268,9 +2307,41 @@ def run_critic_vision_review_round(
 
     sheet_bytes = sheet_path.read_bytes()
     raw_ref_bytes: Optional[bytes] = None
-    if preview_state.workspaceState.splitScreen is not None or preview_state.workspaceState.crop is not None:
+    has_timed_crops = any(
+        tc.start is not None and tc.end is not None and tc.end > tc.start
+        for tc in (preview_state.workspaceState.timedCrops or [])
+    )
+    if (
+        preview_state.workspaceState.splitScreen is not None
+        or preview_state.workspaceState.crop is not None
+        or has_timed_crops
+    ):
         raw_ref_path = work_dir / f"critic_raw_ref_r{round_num}.jpg"
-        mid_tl = timestamps[len(timestamps) // 2][0] if timestamps else 0.5
+        tc0 = next(
+            (
+                tc
+                for tc in (preview_state.workspaceState.timedCrops or [])
+                if tc.start is not None and tc.end is not None and tc.end > tc.start
+            ),
+            None,
+        )
+        base_c = preview_state.workspaceState.crop
+        if (
+            tc0 is not None
+            and preview_state.workspaceState.splitScreen is None
+            and base_c is None
+        ):
+            mid_tl = (float(tc0.start or 0.0) + float(tc0.end or 1.0)) * 0.5
+        elif (
+            base_c is not None
+            and base_c.start is not None
+            and base_c.end is not None
+            and base_c.end > base_c.start
+            and preview_state.workspaceState.splitScreen is None
+        ):
+            mid_tl = (float(base_c.start) + float(base_c.end)) * 0.5
+        else:
+            mid_tl = timestamps[len(timestamps) // 2][0] if timestamps else 0.5
         mid_src = _tl_to_source_seconds(mid_tl, preview_state)
         raw_cmd = build_raw_source_reference_command(ff, source_mp4, mid_src, raw_ref_path)
         try:
@@ -2510,14 +2581,60 @@ def _apply_critic_patches(
                 else:
                     th = max(2, (int(round(out_h * tr)) // 2) * 2)
                     pw, ph = (out_w, th) if pkey == "top" else (out_w, max(2, out_h - th))
-                proj = project_subject_crop_to_panel(
-                    norm_box,
-                    project_state.sourceVideo.width,
-                    project_state.sourceVideo.height,
-                    pw,
-                    ph,
-                    padding=0.05,
+                cur_crop = s_args.get(f"{pkey}_crop") or (
+                    (s_args.get(f"{pkey}_panel") or {}).get("crop")
+                    if isinstance(s_args.get(f"{pkey}_panel"), dict)
+                    else None
                 )
+                norm_area = norm_box["w"] * norm_box["h"]
+                cur_area = (
+                    (float(cur_crop.get("w", 1.0)) * float(cur_crop.get("h", 1.0)))
+                    if isinstance(cur_crop, dict)
+                    else 1.0
+                )
+                is_inset_tighten = (norm_box["w"] <= 0.55 and norm_box["h"] <= 0.65) and (
+                    norm_area < cur_area * 0.98
+                    or (isinstance(cur_crop, dict) and compute_crop_iou(cur_crop, norm_box) > 0.35)
+                )
+                if is_inset_tighten:
+                    ax = (
+                        0.0
+                        if (norm_box["x"] <= 0.005 and norm_box["x"] + norm_box["w"] < 0.95)
+                        else (
+                            1.0
+                            if (norm_box["x"] + norm_box["w"] >= 0.995 and norm_box["x"] > 0.05)
+                            else None
+                        )
+                    )
+                    ay = (
+                        0.0
+                        if (norm_box["y"] <= 0.005 and norm_box["y"] + norm_box["h"] < 0.95)
+                        else (
+                            1.0
+                            if (norm_box["y"] + norm_box["h"] >= 0.995 and norm_box["y"] > 0.05)
+                            else None
+                        )
+                    )
+                    proj = project_subject_crop_to_panel(
+                        norm_box,
+                        project_state.sourceVideo.width,
+                        project_state.sourceVideo.height,
+                        pw,
+                        ph,
+                        padding=0.0,
+                        inscribe_inside_box=True,
+                        anchor_x=ax,
+                        anchor_y=ay,
+                    )
+                else:
+                    proj = project_subject_crop_to_panel(
+                        norm_box,
+                        project_state.sourceVideo.width,
+                        project_state.sourceVideo.height,
+                        pw,
+                        ph,
+                        padding=0.05,
+                    )
                 crop_dict = {**proj, "fit_mode": "cover"}
                 s_args[f"{pkey}_crop"] = crop_dict
                 if isinstance(s_args.get(f"{pkey}_panel"), dict):
@@ -2544,11 +2661,82 @@ def _apply_critic_patches(
 
         elif ptype == "adjust_crop":
             norm_box = _parse_critic_xywh_box(p.get("box") if p.get("box") is not None else p.get("crop"))
-            crop_tc = next((tc for tc in calls if tc.name == "set_video_crop"), None)
-            if norm_box is not None and crop_tc is not None:
-                crop_tc.arguments = {**dict(crop_tc.arguments or {}), **norm_box, "fit_mode": "cover"}
-                applied_notes.append("Critic adjusted single video crop")
-                canonical_ops.append({"type": ptype, "crop": norm_box})
+            if norm_box is not None:
+                patch_idx = p.get("index") if isinstance(p.get("index"), int) else None
+                patch_start = p.get("start")
+                timed_crops_tc = next((tc for tc in calls if tc.name == "set_timed_crops"), None)
+                crop_tcs = [tc for tc in calls if tc.name == "set_video_crop"]
+                if (
+                    timed_crops_tc is not None
+                    and isinstance((timed_crops_tc.arguments or {}).get("crops"), list)
+                    and timed_crops_tc.arguments["crops"]
+                ):
+                    crops_list = [
+                        dict(c) for c in timed_crops_tc.arguments["crops"] if isinstance(c, dict)
+                    ]
+                    if patch_idx is not None and 0 <= patch_idx < len(crops_list):
+                        crops_list[patch_idx] = {**crops_list[patch_idx], **norm_box, "fit_mode": "cover"}
+                    elif patch_start is not None:
+                        try:
+                            ps_val = float(patch_start)
+                        except (TypeError, ValueError):
+                            ps_val = None
+                        if ps_val is not None:
+                            best_i = min(
+                                range(len(crops_list)),
+                                key=lambda i: 0.0
+                                if float(crops_list[i].get("start", 0.0)) <= ps_val <= float(crops_list[i].get("end", 0.0))
+                                else min(
+                                    abs(ps_val - float(crops_list[i].get("start", 0.0))),
+                                    abs(ps_val - float(crops_list[i].get("end", 0.0))),
+                                ),
+                            )
+                            crops_list[best_i] = {**crops_list[best_i], **norm_box, "fit_mode": "cover"}
+                        else:
+                            crops_list = [{**c, **norm_box, "fit_mode": "cover"} for c in crops_list]
+                    else:
+                        crops_list = [{**c, **norm_box, "fit_mode": "cover"} for c in crops_list]
+                    timed_crops_tc.arguments = {
+                        **dict(timed_crops_tc.arguments or {}),
+                        "crops": crops_list,
+                    }
+                    applied_notes.append("Critic adjusted timed video crop(s)")
+                    canonical_ops.append({"type": ptype, "crop": norm_box, "target": "timed_crops"})
+                elif crop_tcs:
+                    base_tcs = [
+                        tc
+                        for tc in crop_tcs
+                        if (tc.arguments or {}).get("start") is None
+                        or (tc.arguments or {}).get("end") is None
+                    ]
+                    timed_vc_tcs = [
+                        tc
+                        for tc in crop_tcs
+                        if (tc.arguments or {}).get("start") is not None
+                        and (tc.arguments or {}).get("end") is not None
+                    ]
+                    if patch_idx is not None and 0 <= patch_idx < len(crop_tcs):
+                        crop_tcs[patch_idx].arguments = {
+                            **dict(crop_tcs[patch_idx].arguments or {}),
+                            **norm_box,
+                            "fit_mode": "cover",
+                        }
+                    elif timed_vc_tcs and not base_tcs:
+                        for tvc in timed_vc_tcs:
+                            tvc.arguments = {
+                                **dict(tvc.arguments or {}),
+                                **norm_box,
+                                "fit_mode": "cover",
+                            }
+                    else:
+                        target_tc = base_tcs[0] if base_tcs else crop_tcs[0]
+                        target_tc.arguments = {
+                            **dict(target_tc.arguments or {}),
+                            **norm_box,
+                            "fit_mode": "cover",
+                        }
+                    applied_notes.append("Critic adjusted video crop")
+                    canonical_ops.append({"type": ptype, "crop": norm_box})
 
         elif ptype == "set_caption_position":
             pos = str(p.get("position") or "").strip().lower()

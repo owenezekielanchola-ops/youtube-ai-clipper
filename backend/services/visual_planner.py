@@ -503,7 +503,16 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
         for pkey in ("top", "bottom"):
             pbox = raw_pc.get(pkey)
             if isinstance(pbox, dict):
-                norm_pc = normalize_vision_box(pbox.get("box") if isinstance(pbox.get("box"), (dict, list, tuple)) else pbox)
+                raw_inner = (
+                    pbox.get("box")
+                    if isinstance(pbox.get("box"), (dict, list, tuple))
+                    else (
+                        pbox.get("box_2d")
+                        if isinstance(pbox.get("box_2d"), (list, tuple))
+                        else pbox
+                    )
+                )
+                norm_pc = normalize_vision_box(raw_inner)
                 if norm_pc is not None:
                     plan["panel_crops"][pkey] = {
                         "x": norm_pc["x"],
@@ -511,6 +520,16 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
                         "w": norm_pc["w"],
                         "h": norm_pc["h"],
                         "label": str(pbox.get("label") or "")[:80],
+                    }
+            elif isinstance(pbox, (list, tuple)) and len(pbox) == 4:
+                norm_pc = normalize_vision_box(pbox)
+                if norm_pc is not None:
+                    plan["panel_crops"][pkey] = {
+                        "x": norm_pc["x"],
+                        "y": norm_pc["y"],
+                        "w": norm_pc["w"],
+                        "h": norm_pc["h"],
+                        "label": "",
                     }
 
     for sub in raw.get("subjects") or []:
@@ -704,7 +723,16 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
                 continue
             params = {"audio_edit_id": aid}
         elif action == "set_video_crop":
-            norm_vc = normalize_vision_box(params.get("box") if isinstance(params.get("box"), (dict, list, tuple)) else params)
+            raw_box = (
+                params.get("box")
+                if isinstance(params.get("box"), (dict, list, tuple))
+                else (
+                    params.get("box_2d")
+                    if isinstance(params.get("box_2d"), (list, tuple))
+                    else params
+                )
+            )
+            norm_vc = normalize_vision_box(raw_box)
             if norm_vc is not None:
                 cx, cy, cw, ch = norm_vc["x"], norm_vc["y"], norm_vc["w"], norm_vc["h"]
             else:
@@ -723,8 +751,21 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
                 params["end"] = ce
         elif action == "set_split_screen":
             def _norm_pane_crop(raw_c: Any, def_y: float) -> Dict[str, Any]:
+                if isinstance(raw_c, (list, tuple)) and len(raw_c) == 4:
+                    norm_arr = normalize_vision_box(raw_c)
+                    if norm_arr is not None:
+                        return {**norm_arr, "fit_mode": "cover"}
                 rc = raw_c if isinstance(raw_c, dict) else {}
-                norm_c = normalize_vision_box(rc.get("box") if isinstance(rc.get("box"), (dict, list, tuple)) else rc)
+                raw_inner = (
+                    rc.get("box")
+                    if isinstance(rc.get("box"), (dict, list, tuple))
+                    else (
+                        rc.get("box_2d")
+                        if isinstance(rc.get("box_2d"), (list, tuple))
+                        else rc
+                    )
+                )
+                norm_c = normalize_vision_box(raw_inner)
                 if norm_c is not None:
                     px, py, pw, ph = norm_c["x"], norm_c["y"], norm_c["w"], norm_c["h"]
                 else:
@@ -817,10 +858,23 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
             for rc in raw_crops:
                 if not isinstance(rc, dict):
                     continue
-                cx = _clamp(rc.get("x"), 0.0, 0.9, 0.0)
-                cy = _clamp(rc.get("y"), 0.0, 0.9, 0.0)
-                cw = _clamp(rc.get("w"), 0.1, 1.0 - cx, 1.0 - cx)
-                ch = _clamp(rc.get("h"), 0.1, 1.0 - cy, 1.0 - cy)
+                raw_inner = (
+                    rc.get("box")
+                    if isinstance(rc.get("box"), (dict, list, tuple))
+                    else (
+                        rc.get("box_2d")
+                        if isinstance(rc.get("box_2d"), (list, tuple))
+                        else rc
+                    )
+                )
+                norm_tc = normalize_vision_box(raw_inner)
+                if norm_tc is not None:
+                    cx, cy, cw, ch = norm_tc["x"], norm_tc["y"], norm_tc["w"], norm_tc["h"]
+                else:
+                    cx = _clamp(rc.get("x"), 0.0, 0.9, 0.0)
+                    cy = _clamp(rc.get("y"), 0.0, 0.9, 0.0)
+                    cw = _clamp(rc.get("w"), 0.1, 1.0 - cx, 1.0 - cx)
+                    ch = _clamp(rc.get("h"), 0.1, 1.0 - cy, 1.0 - cy)
                 cs = _clamp(rc.get("start"), 0.0, max(0.0, max_t - 0.3), 0.0)
                 ce = min(max_t, max(cs + 0.3, _clamp(rc.get("end"), 0.0, max_t, min(max_t, cs + 2.5))))
                 fm = "cover" if str(rc.get("fit_mode") or rc.get("fitMode") or "").lower() == "cover" else "contain"
@@ -976,6 +1030,21 @@ def convert_visual_plan_to_tool_calls(
     return calls
 
 
+def build_visual_planner_race_plan(
+    gemini_cands: List[Dict[str, Any]],
+    nvidia_cands: List[Dict[str, Any]],
+    hedge_delay: float = 8.0,
+) -> Tuple[List[Dict[str, Any]], float]:
+    """
+    Orders Gemini candidates first as the primary spatial/visual planner and staggers
+    secondary NVIDIA VLM candidates behind a hedge delay so weaker 11B models cannot
+    hijack bounding-box accuracy in a 0ms speed race.
+    """
+    ordered = [*gemini_cands, *nvidia_cands]
+    effective_hedge = float(hedge_delay) if (gemini_cands and len(ordered) > 1) else 0.0
+    return ordered, effective_hedge
+
+
 def plan_visual_edits_with_gemini(
     prompt: str,
     project_state: ProjectState,
@@ -1128,10 +1197,10 @@ def plan_visual_edits_with_gemini(
                     )
             if req_lines:
                 split_target_note = (
-                    "- DUAL-PANEL SPLIT-SCREEN CROP TARGETS: The user wants independent, TIGHT bounding box(es) in normalized 0.0..1.0 {x, y, w, h} (NOT 0..1000, NOT [ymin, xmin, ymax, xmax]) for:\n"
+                    "- DUAL-PANEL SPLIT-SCREEN CROP TARGETS: The user wants independent, TIGHT bounding box(es) for:\n"
                     + "\n".join(req_lines)
                     + "\n  Inspect the attached raw source frames carefully to locate WHERE each requested subject/object/person actually sits anywhere in the frame (it may be a small inset box in any corner, along any edge, or in the center — NEVER guess, NEVER assume a fixed corner, and NEVER include unrelated overlays, chat boxes, or dark main-video margins around it). "
-                    + "Measure the tightest {x, y, w, h} enclosing ONLY that subject. Return BOTH `subjects` entries (with descriptive labels, exact `focus_x`, `focus_y`, and tight `box: {x, y, w, h}`) AND `panel_crops` (`{\"top\": {\"x\":..,\"y\":..,\"w\":..,\"h\":..,\"label\":..}, \"bottom\": {...}}`). Never duplicate boxes if two different targets were requested.\n"
+                    + "Measure the tightest box enclosing ONLY that subject using Gemini native `\"box_2d\": [ymin, xmin, ymax, xmax]` (0..1000 integers) OR normalized 0.0..1.0 `{\"x\": ..., \"y\": ..., \"w\": ..., \"h\": ...}`. Return BOTH `subjects` entries (with descriptive labels, exact `focus_x`, `focus_y`, and tight `box_2d` or `box`) AND `panel_crops` (`{\"top\": {\"box_2d\": [ymin, xmin, ymax, xmax], \"label\": ...}, \"bottom\": {...}}` or `{x, y, w, h}`). Never duplicate boxes if two different targets were requested.\n"
                 )
         planner_instruction = (
             "You are Stage 1 (Visual Planner) for an AI video editor.\n"
@@ -1139,29 +1208,29 @@ def plan_visual_edits_with_gemini(
             "Inspect the attached timestamped video frames (whose timeline starts at 0.00s and ends at "
             f"{total_tl_dur:.2f}s in exact 1:1 Timeline Seconds matching the editor) and the user's request.\n\n"
             "COORDINATE & PLANNING RULES:\n"
-            "- Screen coordinates are normalized 0.0 to 1.0: x=0.0 left edge, x=0.5 center, x=1.0 right edge; "
-            "y=0.0 top edge, y=0.5 center, y=1.0 bottom edge.\n"
+            "- Screen coordinates support EITHER Gemini native `\"box_2d\": [ymin, xmin, ymax, xmax]` (0..1000 integer coordinates) "
+            "OR normalized 0.0..1.0 `\"box\": {\"x\": 0.0..1.0, \"y\": 0.0..1.0, \"w\": 0.0..1.0, \"h\": 0.0..1.0}` (x=0.0 left, x=1.0 right; y=0.0 top, y=1.0 bottom). `focus_x`/`focus_y` are normalized 0.0..1.0.\n"
             f"{crop_coord_note}{split_target_note}"
-            "- Always identify visible subjects (e.g. inset speaker/camera, main scene/gameplay, overlays) dynamically wherever they appear, with `focus_x`, `focus_y`, and tight bounding `box: {x, y, w, h}`.\n"
-            "- Always produce `detected_moments` listing chronologically WHAT THEY ARE DOING and any FUNNY / REACTION / ACTION / PUNCHLINE / AWKWARD / ROAST / WIN moments.\n"
+            "- Always identify visible subjects (e.g. inset speaker/camera, main scene/gameplay, overlays) dynamically wherever they appear, with `focus_x`, `focus_y`, and tight bounding `box_2d: [ymin, xmin, ymax, xmax]` or `box: {x, y, w, h}`.\n"
+            "- Always produce `detected_moments` listing chronologically EVERY matching/key moment (WHAT THEY ARE DOING and any FUNNY / REACTION / SHOCKING / ACTION / PUNCHLINE / AWKWARD / ROAST / WIN moments — do NOT stop at just one if multiple moments occur!).\n"
             "- CONDITIONAL SLOW-MO GROUNDING RULE: For conditional slow-mo requests (`IF ... slow-mo`), ONLY emit `set_clip_speed` (< 1.0x) if you observe a genuine visual impact, fail, twist, or strong reaction occurring AFTER 1.5s (never place conditional slow-mo at 0.0s or < 1.5s unless explicitly asked for slow-mo at the start/intro), and cap the burst to 0.5s–2.0s. If no real impact/twist occurs in the frames, emit ZERO `set_clip_speed` steps.\n"
             "- VISUAL ACTION / COMMENTARY CAPTIONS RULE: When the user asks for captions/text describing what is happening on screen, reaction text, roasting what someone is doing, or visual commentary on silent/action moments, emit `add_caption` steps (`{start, end, text, kind: \"commentary\"}`) in Timeline Seconds (`TL`) anchored strictly to the real actions visible in the attached frames. Each commentary caption MUST be short and punchy (2-6 words) and describe what you actually see happening in those frames. NEVER invent generic filler text; if no notable visual action is visible, emit zero `add_caption` steps.\n"
-            "- CRITICAL CROP vs ZOOM RULE: If the user asks to CROP (e.g. 'crop to creator face', 'replace the zoom with crop', 'crop showing reaction'), you MUST use `set_video_crop` — NEVER use `add_zoom_effect` when the user asked for a crop!\n"
-            "- SPLIT-SCREEN vs SINGLE-CAMERA RULE: For CONDITIONAL auto-split requests ('if both webcam and gameplay are visible...'), NEVER emit `set_split_screen` on single-camera IRL/vlog/podcast clips where only one camera view exists; use a single `set_video_crop` with `fit_mode: \"cover\"` centered on the speaker instead. For EXPLICIT 2-panel requests (e.g. naming objects/subjects for top and bottom panels), measure tight bounding boxes in `panel_crops` and `subjects`.\n"
-            "- `set_video_crop` takes `{x, y, w, h}` (normalized 0.0..1.0 bounding box around the requested subject/face) PLUS optional `start` and `end` (in Timeline Seconds `TL`) when the user asks to crop at a specific moment/funny part or 'only for a while'.\n"
+            "- CRITICAL CROP vs ZOOM RULE: If the user asks to CROP or FOCUS ON a subject (e.g. 'crop to creator face', 'focus on his face when something shocking happens', 'replace the zoom with crop'), you MUST use `set_video_crop` or `set_timed_crops` — NEVER use `add_zoom_effect` when the user asked for a crop/focus!\n"
+            "- SPLIT-SCREEN vs SINGLE-CAMERA RULE: For CONDITIONAL auto-split requests ('if both webcam and gameplay are visible...'), NEVER emit `set_split_screen` on single-camera IRL/vlog/podcast clips where only one camera view exists; use a single `set_video_crop` with `fit_mode: \"cover\"` centered on the speaker instead. For EXPLICIT 2-panel requests (e.g. naming objects/subjects for top and bottom or left and right panels), measure tight bounding boxes in `panel_crops` and `subjects`.\n"
+            "- `set_video_crop` takes `box_2d` or `{x, y, w, h}` PLUS optional `start` and `end` (in Timeline Seconds `TL`). When multiple situational/reaction moments occur in the clip, emit multiple timed `set_video_crop` steps OR a single `set_timed_crops` step with `crops: [{box_2d or x/y/w/h, start, end}, ...]` covering EVERY matching moment!\n"
             "- If the user asks to REMOVE or REPLACE an existing zoom, include a `delete_zoom_effect` step with its `zoom_id` from `Active Zoom Effects`.\n"
             "- SMART SFX PLACEMENT RULE: For any SFX request (including open-ended prompts like 'add SFX that fits the video'), inspect EVERY entry in the live `Available Uploaded SFX Library` (`id`, `name`, `tags`, `use_case`, `duration_sec`). You may select ANY fitting `id` from the live library — do NOT restrict yourself to generic sound names. Pick 2 to 6 key visual/story moments, match each beat to the most semantically fitting `id` via its `name`, `tags`, and `use_case`, space triggers at least 1.8s apart, vary sounds across distinct beats, and emit one `add_sfx_clip` step per beat with `{start, asset_id, sfx_name, volume}` (volume typically 0.75 to 0.9).\n"
             "- Output VALID JSON ONLY matching this schema:\n"
             "{\n"
             '  "scene_summary": "Brief description of visual layout and overall funny/action story",\n'
-            '  "subjects": [{"label": "creator facecam", "focus_x": 0.18, "focus_y": 0.22, "box": {"x": 0.04, "y": 0.05, "w": 0.28, "h": 0.34}}],\n'
-            '  "panel_crops": {"top": {"x": 0.04, "y": 0.05, "w": 0.28, "h": 0.34, "label": "requested top subject"}, "bottom": {"x": 0.45, "y": 0.20, "w": 0.40, "h": 0.50, "label": "requested bottom subject"}},\n'
+            '  "subjects": [{"label": "creator facecam", "focus_x": 0.18, "focus_y": 0.22, "box_2d": [50, 40, 390, 320]}],\n'
+            '  "panel_crops": {"top": {"box_2d": [50, 40, 390, 320], "label": "requested top subject"}, "bottom": {"box_2d": [200, 450, 700, 850], "label": "requested bottom subject"}},\n'
             '  "detected_moments": [\n'
             '    {"start": 4.2, "end": 6.8, "moment_type": "funny" | "reaction" | "hook" | "action" | "buildup" | "punchline" | "highlight", "description": "What they are doing / why this part is funny or key", "target_subject": "creator facecam"}\n'
             "  ],\n"
             '  "planned_steps": [\n'
             '    {\n'
-            '      "action": "add_caption" | "add_zoom_effect" | "delete_zoom_effect" | "add_drawing" | "add_sfx_clip" | "set_clip_speed" | "set_video_crop" | "set_split_screen" | "update_split_panel",\n'
+            '      "action": "add_caption" | "add_zoom_effect" | "delete_zoom_effect" | "add_drawing" | "add_sfx_clip" | "set_clip_speed" | "set_video_crop" | "set_timed_crops" | "set_split_screen" | "update_split_panel",\n'
             '      "reason": "Why & where on screen",\n'
             '      "params": {\n'
             '        // add_caption: start, end (TL sec), text (2-6 words observed in frames), kind ("commentary")\n'
@@ -1170,7 +1239,8 @@ def plan_visual_edits_with_gemini(
             '        // add_drawing: start, end, tool ("arrow"|"circle"|"rect"|"line"|"highlight"), points: [{"x":..,"y":..},{"x":..,"y":..}], color, stroke_width\n'
             '        // add_sfx_clip: start, asset_id, sfx_name, volume\n'
             '        // set_clip_speed: start_time, end_time, speed\n'
-            '        // set_video_crop: x, y, w, h (0.0 to 1.0), plus optional start, end (TL sec)\n'
+            '        // set_video_crop: box_2d [ymin, xmin, ymax, xmax] OR x, y, w, h (0.0..1.0), plus optional start, end (TL sec)\n'
+            '        // set_timed_crops: crops: [{box_2d or x/y/w/h, start, end, fit_mode}]\n'
             "      }\n"
             "    }\n"
             "  ],\n"
@@ -1183,6 +1253,8 @@ def plan_visual_edits_with_gemini(
         ]
         director_block = ""
         if director_brief:
+            triggers_json = json.dumps(director_brief.get("situational_triggers") or [])
+            split_p_json = json.dumps(director_brief.get("split_panels")) if director_brief.get("split_panels") else ""
             director_block = (
                 "STAGE 0 AI DIRECTOR BRIEF:\n"
                 f"- Target Subjects to Locate: {json.dumps(director_brief.get('target_subjects') or [])}\n"
@@ -1191,6 +1263,16 @@ def plan_visual_edits_with_gemini(
                 + (
                     f" ({director_brief.get('time_hint')})"
                     if director_brief.get("time_hint")
+                    else ""
+                )
+                + (
+                    f"\n- Situational Triggers (detect ALL matching timestamps): {triggers_json}"
+                    if director_brief.get("situational_triggers")
+                    else ""
+                )
+                + (
+                    f"\n- Split-Screen Panels Requested: {split_p_json}"
+                    if split_p_json
                     else ""
                 )
                 + "\n"
@@ -1277,13 +1359,11 @@ def plan_visual_edits_with_gemini(
                         )
                     nvidia_cands.append({"provider": "nvidia", "model": n_model, "fn": _run_nv})
 
-            # Interleave Gemini & NVIDIA so top model from each races concurrently
-            racer_cands: List[Dict[str, Any]] = []
-            for idx in range(max(len(gemini_cands), len(nvidia_cands))):
-                if idx < len(nvidia_cands):
-                    racer_cands.append(nvidia_cands[idx])
-                if idx < len(gemini_cands):
-                    racer_cands.append(gemini_cands[idx])
+            # Gemini-first spatial/visual planner ordering with staggered hedge so weaker NVIDIA 11B
+            # models never hijack spatial coordinates in a 0ms speed race.
+            racer_cands, hedge_sec = build_visual_planner_race_plan(
+                gemini_cands, nvidia_cands, hedge_delay=8.0
+            )
 
             if racer_cands:
                 try:
@@ -1293,7 +1373,7 @@ def plan_visual_edits_with_gemini(
                         label="visual_planner_deep" if deep_think else "visual_planner",
                         max_workers=4,
                         per_race_timeout=65.0 if deep_think else 35.0,
-                        hedge_delay_sec=0.0,
+                        hedge_delay_sec=hedge_sec,
                     )
                     tag = f"{winner['provider']}:{winner['model']} ({winner['latency_ms']:.0f}ms)"
                     # Inspect any secondary video panel requesting a crop in the same pass
@@ -1364,7 +1444,7 @@ def plan_visual_edits_with_gemini(
                                                 label=f"sec_crop_{pkey}",
                                                 max_workers=2,
                                                 per_race_timeout=30.0,
-                                                hedge_delay_sec=0.0,
+                                                hedge_delay_sec=6.0 if (has_gemini and len(sec_cands) > 1) else 0.0,
                                             )
                                             sb = sec_res.get("box") if isinstance(sec_res.get("box"), (dict, list, tuple)) else sec_res
                                             norm_sb = normalize_vision_box(sb)

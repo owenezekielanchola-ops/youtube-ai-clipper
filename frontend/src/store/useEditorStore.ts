@@ -2725,21 +2725,58 @@ export const useEditorStore = create<EditorStoreState>()(
             Number.isFinite(crop.start) &&
             Number.isFinite(crop.end) &&
             Number(crop.end) > Number(crop.start) + 0.1;
+          if (hasTimeWindow) {
+            const tStart = Math.max(0, Number(Number(crop.start).toFixed(2)));
+            const tEnd = Math.max(tStart + 0.2, Number(Number(crop.end).toFixed(2)));
+            const nextTimedCrops: VideoCropRect[] = [];
+            for (const existing of prevWs.timedCrops ?? []) {
+              if (existing.start == null || existing.end == null) {
+                nextTimedCrops.push(existing);
+                continue;
+              }
+              if (existing.end <= tStart + 0.05 || existing.start >= tEnd - 0.05) {
+                nextTimedCrops.push(existing);
+                continue;
+              }
+              if (tStart - existing.start >= 0.2) {
+                nextTimedCrops.push({
+                  ...existing,
+                  end: Number(tStart.toFixed(2)),
+                });
+              }
+              if (existing.end - tEnd >= 0.2) {
+                nextTimedCrops.push({
+                  ...existing,
+                  start: Number(tEnd.toFixed(2)),
+                });
+              }
+            }
+            if (!isFullFrame) {
+              nextTimedCrops.push({
+                x,
+                y,
+                w,
+                h,
+                fitMode,
+                start: tStart,
+                end: tEnd,
+              });
+            }
+            nextTimedCrops.sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
+            return {
+              project: {
+                ...state.project,
+                workspaceState: {
+                  ...prevWs,
+                  timedCrops: nextTimedCrops,
+                },
+              },
+            };
+          }
           const nextCrop: VideoCropRect | null = isFullFrame
             ? null
-            : hasTimeWindow
-              ? {
-                  x,
-                  y,
-                  w,
-                  h,
-                  fitMode,
-                  start: Math.max(0, Number(Number(crop.start).toFixed(2))),
-                  end: Math.max(0.2, Number(Number(crop.end).toFixed(2))),
-                }
-              : { x, y, w, h, fitMode };
-          const nextBaseCrop =
-            nextCrop && nextCrop.start == null && nextCrop.end == null ? nextCrop : null;
+            : { x, y, w, h, fitMode };
+          const nextBaseCrop = nextCrop;
           const baseChanged =
             !prevBaseSplit &&
             (prevBaseCrop?.x !== nextBaseCrop?.x ||
@@ -2820,6 +2857,7 @@ export const useEditorStore = create<EditorStoreState>()(
               workspaceState: {
                 ...prevWs,
                 crop: null,
+                timedCrops: [],
               },
               tracks: {
                 ...state.project.tracks,
@@ -3493,13 +3531,20 @@ export const useEditorStore = create<EditorStoreState>()(
                       : !isReset && (targetAspect === '9:16' || targetAspect === '1:1')
                         ? 'cover'
                         : 'contain';
-                store.set_video_crop({ x, y, w, h, start, end, fitMode });
-                if (!isReset && start !== undefined && end !== undefined && end > start) {
-                  store.setPlayheadPosition(start);
+                const hasTimedWindow = start !== undefined && end !== undefined && end > start + 0.1;
+                if (isReset && !hasTimedWindow) {
+                  store.reset_video_crop();
+                } else {
+                  store.set_video_crop({ x, y, w, h, start, end, fitMode });
+                  if (!isReset && hasTimedWindow && start !== undefined) {
+                    store.setPlayheadPosition(start);
+                  }
                 }
                 summary = isReset
-                  ? 'Reset video crop to full frame'
-                  : start !== undefined && end !== undefined && end > start
+                  ? hasTimedWindow && start !== undefined && end !== undefined
+                    ? `Cleared timed crop (${start.toFixed(1)}s–${end.toFixed(1)}s)`
+                    : 'Reset video crop to full frame'
+                  : hasTimedWindow && start !== undefined && end !== undefined
                     ? `Cropped frame (${Math.round(w * 100)}% x ${Math.round(h * 100)}% from ${start.toFixed(1)}s to ${end.toFixed(1)}s)`
                     : `Cropped frame (${Math.round(w * 100)}% x ${Math.round(h * 100)}%)`;
                 break;

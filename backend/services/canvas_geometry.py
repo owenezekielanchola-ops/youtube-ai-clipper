@@ -1,3 +1,4 @@
+import math
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from schemas import DrawingPoint, SplitScreenLayout, VideoCropRect
@@ -101,26 +102,63 @@ def project_subject_crop_to_panel(
     panel_width: int,
     panel_height: int,
     padding: float = 0.08,
+    inscribe_inside_box: bool = False,
+    anchor_x: Optional[float] = None,
+    anchor_y: Optional[float] = None,
 ) -> Dict[str, float]:
     """
-    Expands/adapts a tight normalized subject box {x, y, w, h} around its center so
-    that its pixel aspect ratio matches the target split panel (panel_width x panel_height)
-    while keeping edge-aligned subjects tightly framed without pulling in >50% unrelated
-    frame width on narrow edge boxes.
+    Adapts a normalized subject box {x, y, w, h} so its pixel aspect ratio matches the
+    target split panel (panel_width x panel_height).
+    - When `inscribe_inside_box=False` (default): expands around center (preserving edge
+      alignment without >50% bloat on narrow edge boxes).
+    - When `inscribe_inside_box=True`: never expands outside `[bx, bx+bw] x [by, by+bh]`;
+      inscribes the target panel aspect ratio strictly inside the input box centered on
+      `(anchor_x, anchor_y)` or the box center.
     """
     bx, by, bw, bh = _extract_rect_coords(box)
     cx = bx + bw * 0.5
     cy = by + bh * 0.5
-
-    pad = max(0.0, min(0.35, float(padding)))
-    req_w = min(1.0, bw * (1.0 + 2.0 * pad))
-    req_h = min(1.0, bh * (1.0 + 2.0 * pad))
 
     src_w = float(source_width) if source_width and source_width > 0 else 16.0
     src_h = float(source_height) if source_height and source_height > 0 else 9.0
     src_aspect = src_w / max(1.0, src_h)
     panel_aspect = max(1.0, float(panel_width)) / max(1.0, float(panel_height))
     target_norm_ratio = panel_aspect / max(1e-4, src_aspect)
+
+    if inscribe_inside_box:
+        box_norm_ratio = bw / max(1e-4, bh)
+        if box_norm_ratio >= target_norm_ratio:
+            nh = bh
+            nw = min(bw, nh * target_norm_ratio)
+        else:
+            nw = bw
+            nh = min(bh, nw / max(1e-4, target_norm_ratio))
+
+        fx = _clamp01(anchor_x) if anchor_x is not None else cx
+        fy = _clamp01(anchor_y) if anchor_y is not None else cy
+        fx = max(bx, min(bx + bw, fx))
+        fy = max(by, min(by + bh, fy))
+
+        nx = max(bx, min(bx + bw - nw, fx - nw * 0.5))
+        ny = max(by, min(by + bh - nh, fy - nh * 0.5))
+
+        rx = round(nx, 4)
+        if rx < bx:
+            rx = math.ceil(bx * 10000.0) / 10000.0
+        ry = round(ny, 4)
+        if ry < by:
+            ry = math.ceil(by * 10000.0) / 10000.0
+        max_rw = max(0.0, (bx + bw) - rx)
+        max_rh = max(0.0, (by + bh) - ry)
+        rw = min(round(nw, 4), math.floor(max_rw * 10000.0) / 10000.0)
+        rh = min(round(nh, 4), math.floor(max_rh * 10000.0) / 10000.0)
+        rw = max(0.01, rw) if max_rw >= 0.01 else round(max_rw, 4)
+        rh = max(0.01, rh) if max_rh >= 0.01 else round(max_rh, 4)
+        return {"x": rx, "y": ry, "w": rw, "h": rh}
+
+    pad = max(0.0, min(0.35, float(padding)))
+    req_w = min(1.0, bw * (1.0 + 2.0 * pad))
+    req_h = min(1.0, bh * (1.0 + 2.0 * pad))
 
     cur_norm_ratio = req_w / max(1e-4, req_h)
     cy_anchor = cy
@@ -156,6 +194,115 @@ def project_subject_crop_to_panel(
         "y": round(ny, 4),
         "w": round(nw, 4),
         "h": round(nh, 4),
+    }
+
+
+def compute_inset_avoiding_scene_crop(
+    inset_box: Union[VideoCropRect, Dict[str, Any]],
+    source_w: Optional[int],
+    source_h: Optional[int],
+    panel_w: int,
+    panel_h: int,
+) -> Dict[str, float]:
+    """
+    Selects a clean main-scene crop matching (panel_w, panel_h) aspect ratio while
+    minimizing overlap with a bounded inset box (e.g. corner or edge webcam overlay).
+    """
+    ix, iy, iw, ih = _extract_rect_coords(inset_box)
+    src_w = float(source_w) if source_w and source_w > 0 else 16.0
+    src_h = float(source_h) if source_h and source_h > 0 else 9.0
+    src_aspect = src_w / max(1.0, src_h)
+    panel_aspect = max(1.0, float(panel_w)) / max(1.0, float(panel_h))
+    target_norm_ratio = panel_aspect / max(1e-4, src_aspect)
+
+    if target_norm_ratio <= 1.0:
+        max_w, max_h = target_norm_ratio, 1.0
+    else:
+        max_w, max_h = 1.0, 1.0 / target_norm_ratio
+    max_w = max(0.05, min(1.0, max_w))
+    max_h = max(0.05, min(1.0, max_h))
+    max_area = max(1e-4, max_w * max_h)
+
+    candidates: List[Dict[str, float]] = []
+    sub_rects = [
+        {"x": ix + iw, "y": 0.0, "w": max(0.0, 1.0 - (ix + iw)), "h": 1.0},
+        {"x": 0.0, "y": 0.0, "w": ix, "h": 1.0},
+        {"x": 0.0, "y": iy + ih, "w": 1.0, "h": max(0.0, 1.0 - (iy + ih))},
+        {"x": 0.0, "y": 0.0, "w": 1.0, "h": iy},
+    ]
+    for sr in sub_rects:
+        if sr["w"] >= 0.20 and sr["h"] >= 0.20:
+            candidates.append(
+                project_subject_crop_to_panel(
+                    sr,
+                    source_w,
+                    source_h,
+                    panel_w,
+                    panel_h,
+                    padding=0.0,
+                    inscribe_inside_box=True,
+                    anchor_x=0.5,
+                    anchor_y=0.5,
+                )
+            )
+
+    cand_xs = sorted(
+        {
+            0.0,
+            round(max(0.0, min(1.0 - max_w, ix + iw)), 4),
+            round(max(0.0, min(1.0 - max_w, ix - max_w)), 4),
+            round((1.0 - max_w) * 0.5, 4),
+            round(max(0.0, 1.0 - max_w), 4),
+        }
+    )
+    cand_ys = sorted(
+        {
+            0.0,
+            round(max(0.0, min(1.0 - max_h, iy + ih)), 4),
+            round(max(0.0, min(1.0 - max_h, iy - max_h)), 4),
+            round((1.0 - max_h) * 0.5, 4),
+            round(max(0.0, 1.0 - max_h), 4),
+        }
+    )
+    for cx_pos in cand_xs:
+        for cy_pos in cand_ys:
+            candidates.append(
+                {
+                    "x": round(cx_pos, 4),
+                    "y": round(cy_pos, 4),
+                    "w": round(max_w, 4),
+                    "h": round(max_h, 4),
+                }
+            )
+
+    viable = [
+        c
+        for c in candidates
+        if c["w"] >= 0.25 and c["h"] >= 0.25 and (c["w"] * c["h"]) >= 0.22 * max_area
+    ]
+    pool = viable if viable else candidates
+    inset_area = max(1e-6, iw * ih)
+
+    def _score(c: Dict[str, float]) -> float:
+        x0 = max(ix, c["x"])
+        y0 = max(iy, c["y"])
+        x1 = min(ix + iw, c["x"] + c["w"])
+        y1 = min(iy + ih, c["y"] + c["h"])
+        inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+        cand_area = max(1e-6, c["w"] * c["h"])
+        overlap_inset = inter / inset_area
+        overlap_cand = inter / cand_area
+        cx = c["x"] + c["w"] * 0.5
+        cy = c["y"] + c["h"] * 0.5
+        dist = math.hypot(cx - 0.5, cy - 0.5)
+        return -10.0 * overlap_inset - 6.0 * overlap_cand + 1.5 * (cand_area / max_area) - 0.4 * dist
+
+    best = max(pool, key=_score)
+    return {
+        "x": round(best["x"], 4),
+        "y": round(best["y"], 4),
+        "w": round(best["w"], 4),
+        "h": round(best["h"], 4),
     }
 
 
