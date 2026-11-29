@@ -51,13 +51,15 @@ export const LeftMediaAndCaptions: React.FC = () => {
   const updateSfxAssetMeta = useEditorStore((s) => s.updateSfxAssetMeta);
   const deleteSfxAssetFromLibrary = useEditorStore((s) => s.deleteSfxAssetFromLibrary);
   const add_sfx_clip = useEditorStore((s) => s.add_sfx_clip);
-  const add_audio_edit = useEditorStore((s) => s.add_audio_edit);
 
   const [leftTab, setLeftTab] = useState<'captions' | 'voice' | 'sfx'>('captions');
   const [showSourceDetails, setShowSourceDetails] = useState(true);
   const [sfxSearch, setSfxSearch] = useState('');
   const [playingAssetId, setPlayingAssetId] = useState<string | null>(null);
   const [tagDrafts, setTagDrafts] = useState<Record<string, string>>({});
+  const [descDrafts, setDescDrafts] = useState<Record<string, string>>({});
+  const [uploadTags, setUploadTags] = useState('');
+  const [uploadDescription, setUploadDescription] = useState('');
   const [capTimeDrafts, setCapTimeDrafts] = useState<
     Record<string, { start?: string; end?: string }>
   >({});
@@ -423,7 +425,8 @@ export const LeftMediaAndCaptions: React.FC = () => {
       (a) =>
         a.name.toLowerCase().includes(q) ||
         a.tags.some((t) => t.toLowerCase().includes(q)) ||
-        (a.description || '').toLowerCase().includes(q),
+        (a.description || '').toLowerCase().includes(q) ||
+        (a.use_case || '').toLowerCase().includes(q),
     );
   }, [sfxLibrary, sfxSearch]);
 
@@ -797,6 +800,14 @@ export const LeftMediaAndCaptions: React.FC = () => {
                     </div>
 
                     <div className="flex items-center gap-1">
+                      {(cap.kind === 'commentary' || cap.captionKind === 'commentary') && (
+                        <span
+                          title="Visual action commentary caption"
+                          className="px-2 py-0.5 rounded-md bg-cyan-400/15 text-cyan-200 text-[10px] font-medium"
+                        >
+                          Commentary
+                        </span>
+                      )}
                       {cap.isManuallyEdited && (
                         <span
                           title="Manually edited — locked so AI won't overwrite your changes"
@@ -1192,7 +1203,17 @@ export const LeftMediaAndCaptions: React.FC = () => {
               className="hidden"
               onChange={(e) => {
                 if (e.target.files && e.target.files.length > 0) {
-                  void uploadSfxFiles(e.target.files);
+                  const parsedTags = uploadTags
+                    .split(',')
+                    .map((t) => t.trim())
+                    .filter(Boolean);
+                  void uploadSfxFiles(
+                    e.target.files,
+                    parsedTags.length > 0 ? parsedTags : undefined,
+                    uploadDescription.trim() || undefined,
+                  );
+                  setUploadTags('');
+                  setUploadDescription('');
                   e.target.value = '';
                 }
               }}
@@ -1222,34 +1243,64 @@ export const LeftMediaAndCaptions: React.FC = () => {
           </div>
 
           <div className="p-2.5 space-y-2.5">
-            <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                setIsDragOver(true);
-              }}
-              onDragLeave={() => setIsDragOver(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setIsDragOver(false);
-                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                  void uploadSfxFiles(e.dataTransfer.files);
-                }
-              }}
-              onClick={() => sfxInputRef.current?.click()}
-              className={`border border-dashed rounded-xl py-2 px-3 flex items-center gap-2.5 cursor-pointer transition ${
-                isDragOver
-                  ? 'border-emerald-400 bg-emerald-500/15'
-                  : 'border-[#333c4e] hover:border-emerald-400/70 bg-[#1c212d]/60'
-              }`}
-            >
-              <Upload className="w-4 h-4 text-emerald-300 shrink-0" />
-              <div className="min-w-0 text-left">
-                <p className="text-xs font-semibold text-slate-100">
-                  Upload MP3 Sound Effects
-                </p>
-                <p className="text-[10px] text-slate-400 leading-snug">
-                  Drop .mp3 files — you &amp; AI can place them
-                </p>
+            <div className="rounded-xl border border-[#272f40] bg-[#1c212d]/70 p-2 space-y-1.5">
+              <div className="grid grid-cols-1 gap-1.5">
+                <input
+                  type="text"
+                  value={uploadTags}
+                  onChange={(e) => setUploadTags(e.target.value)}
+                  placeholder="Optional tags before upload (e.g. metal, clang, fail)"
+                  aria-label="Upload SFX tags"
+                  className="w-full bg-[#12161f] border border-[#272f40] focus:border-emerald-400/70 rounded-lg px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 outline-none"
+                />
+                <input
+                  type="text"
+                  value={uploadDescription}
+                  onChange={(e) => setUploadDescription(e.target.value)}
+                  placeholder="Optional use case (e.g. Funny metallic crash when someone drops something)"
+                  aria-label="Upload SFX description"
+                  className="w-full bg-[#12161f] border border-[#272f40] focus:border-emerald-400/70 rounded-lg px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 outline-none"
+                />
+              </div>
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragOver(true);
+                }}
+                onDragLeave={() => setIsDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDragOver(false);
+                  if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                    const parsedTags = uploadTags
+                      .split(',')
+                      .map((t) => t.trim())
+                      .filter(Boolean);
+                    void uploadSfxFiles(
+                      e.dataTransfer.files,
+                      parsedTags.length > 0 ? parsedTags : undefined,
+                      uploadDescription.trim() || undefined,
+                    );
+                    setUploadTags('');
+                    setUploadDescription('');
+                  }
+                }}
+                onClick={() => sfxInputRef.current?.click()}
+                className={`border border-dashed rounded-xl py-2 px-3 flex items-center gap-2.5 cursor-pointer transition ${
+                  isDragOver
+                    ? 'border-emerald-400 bg-emerald-500/15'
+                    : 'border-[#333c4e] hover:border-emerald-400/70 bg-[#12161f]/70'
+                }`}
+              >
+                <Upload className="w-4 h-4 text-emerald-300 shrink-0" />
+                <div className="min-w-0 text-left">
+                  <p className="text-xs font-semibold text-slate-100">
+                    Upload MP3 Sound Effects
+                  </p>
+                  <p className="text-[10px] text-slate-400 leading-snug">
+                    Drop audio files — AI auto-reads tags &amp; use case
+                  </p>
+                </div>
               </div>
             </div>
 
@@ -1336,7 +1387,54 @@ export const LeftMediaAndCaptions: React.FC = () => {
                             e.currentTarget.blur();
                           }
                         }}
-                        placeholder="e.g. boom, whoosh, laugh, pop"
+                        placeholder="e.g. metal, clang, fail, impact"
+                        className="w-full bg-[#12161f] border border-[#272f40] focus:border-emerald-400/70 rounded-lg px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 outline-none"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-medium text-slate-400">
+                        When to use (AI description)
+                      </label>
+                      <input
+                        type="text"
+                        value={
+                          descDrafts[asset.id] ??
+                          (asset.use_case || asset.description || '')
+                        }
+                        onChange={(e) =>
+                          setDescDrafts((prev) => ({
+                            ...prev,
+                            [asset.id]: e.target.value,
+                          }))
+                        }
+                        onBlur={() => {
+                          const currentVal =
+                            descDrafts[asset.id] ??
+                            (asset.use_case || asset.description || '');
+                          const cleaned = currentVal.trim();
+                          setDescDrafts((prev) => {
+                            const next = { ...prev };
+                            delete next[asset.id];
+                            return next;
+                          });
+                          const existingVal = (
+                            asset.use_case ||
+                            asset.description ||
+                            ''
+                          ).trim();
+                          if (cleaned === existingVal) return;
+                          void updateSfxAssetMeta(asset.id, {
+                            description: cleaned,
+                            use_case: cleaned,
+                          });
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.currentTarget.blur();
+                          }
+                        }}
+                        placeholder="Describe what it sounds like & when it fits..."
                         className="w-full bg-[#12161f] border border-[#272f40] focus:border-emerald-400/70 rounded-lg px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 outline-none"
                       />
                     </div>

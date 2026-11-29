@@ -1,5 +1,5 @@
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class WordTimestamp(BaseModel):
@@ -14,7 +14,11 @@ class CaptionItem(BaseModel):
     end: float
     text: str
     isManuallyEdited: bool = False
-    captionKind: Literal["subtitle", "intro_hook"] = "subtitle"
+    captionKind: Literal["subtitle", "intro_hook", "commentary"] = "subtitle"
+    kind: Literal["speech", "commentary"] = "speech"
+    position: Optional[Literal["top", "middle", "bottom"]] = None
+    posX: Optional[float] = None
+    posY: Optional[float] = None
     highlightedWords: List[str] = Field(default_factory=list)
     words: List[WordTimestamp] = Field(default_factory=list)
 
@@ -67,12 +71,14 @@ class SfxAsset(BaseModel):
     duration: float
     tags: List[str] = Field(default_factory=list)
     description: str = ""
+    use_case: str = ""
 
 
 class SfxUpdateRequest(BaseModel):
     name: Optional[str] = None
     tags: Optional[List[str]] = None
     description: Optional[str] = None
+    use_case: Optional[str] = None
 
 
 class SfxClipItem(BaseModel):
@@ -106,8 +112,20 @@ class SourceVideo(BaseModel):
     title: str
     thumbnail: str
     originalDuration: float
+    width: Optional[int] = None
+    height: Optional[int] = None
     heatmap: List[HeatmapPoint] = Field(default_factory=list)
     audioPeaks: List[float] = Field(default_factory=list)
+
+
+class SecondaryVideo(BaseModel):
+    id: str
+    name: str
+    filePath: str = ""
+    mediaUrl: str
+    duration: float = 0.0
+    width: Optional[int] = None
+    height: Optional[int] = None
 
 
 class TimeRange(BaseModel):
@@ -122,6 +140,81 @@ class VideoCropRect(BaseModel):
     h: float = 1.0
     start: Optional[float] = None
     end: Optional[float] = None
+    fitMode: Literal["contain", "cover"] = "contain"
+
+
+def _is_full_crop_rect(rect: VideoCropRect) -> bool:
+    return (
+        float(rect.x) <= 0.002
+        and float(rect.y) <= 0.002
+        and float(rect.w) >= 0.998
+        and float(rect.h) >= 0.998
+    )
+
+
+class SplitScreenPanel(BaseModel):
+    sourceId: str = "primary"
+    cropEnabled: bool = False
+    crop: VideoCropRect = Field(
+        default_factory=lambda: VideoCropRect(x=0.0, y=0.0, w=1.0, h=1.0, fitMode="cover")
+    )
+    label: Optional[str] = None
+    volume: float = 1.0
+
+
+class SplitScreenLayout(BaseModel):
+    enabled: bool = False
+    mode: Literal["vertical_stack", "vertical", "horizontal"] = "vertical_stack"
+    topRatio: float = 0.5
+    topCrop: VideoCropRect = Field(
+        default_factory=lambda: VideoCropRect(x=0.0, y=0.0, w=1.0, h=0.5, fitMode="cover")
+    )
+    bottomCrop: VideoCropRect = Field(
+        default_factory=lambda: VideoCropRect(x=0.0, y=0.5, w=1.0, h=0.5, fitMode="cover")
+    )
+    topPanel: Optional[SplitScreenPanel] = None
+    bottomPanel: Optional[SplitScreenPanel] = None
+    start: Optional[float] = None
+    end: Optional[float] = None
+
+    @model_validator(mode="after")
+    def _sync_panels_and_legacy_crops(self) -> "SplitScreenLayout":
+        if self.topPanel is None:
+            self.topPanel = SplitScreenPanel(
+                sourceId="primary",
+                cropEnabled=not _is_full_crop_rect(self.topCrop),
+                crop=self.topCrop.model_copy(),
+            )
+        else:
+            if self.topPanel.cropEnabled:
+                self.topCrop = self.topPanel.crop.model_copy()
+            else:
+                self.topCrop = VideoCropRect(
+                    x=0.0,
+                    y=0.0,
+                    w=1.0,
+                    h=1.0,
+                    fitMode=self.topPanel.crop.fitMode,
+                )
+
+        if self.bottomPanel is None:
+            self.bottomPanel = SplitScreenPanel(
+                sourceId="primary",
+                cropEnabled=not _is_full_crop_rect(self.bottomCrop),
+                crop=self.bottomCrop.model_copy(),
+            )
+        else:
+            if self.bottomPanel.cropEnabled:
+                self.bottomCrop = self.bottomPanel.crop.model_copy()
+            else:
+                self.bottomCrop = VideoCropRect(
+                    x=0.0,
+                    y=0.0,
+                    w=1.0,
+                    h=1.0,
+                    fitMode=self.bottomPanel.crop.fitMode,
+                )
+        return self
 
 
 class OverlayStyle(BaseModel):
@@ -148,6 +241,8 @@ class WorkspaceState(BaseModel):
     overlayText: Optional[str] = None
     overlayStyle: OverlayStyle = Field(default_factory=OverlayStyle)
     crop: Optional[VideoCropRect] = None
+    timedCrops: List[VideoCropRect] = Field(default_factory=list)
+    splitScreen: Optional[SplitScreenLayout] = None
 
 
 class TracksState(BaseModel):
@@ -167,6 +262,9 @@ class CaptionStyle(BaseModel):
     highlightColor: str = "#FACC15"
     position: Literal["top", "middle", "bottom"] = "bottom"
     isBold: bool = True
+    posX: Optional[float] = None
+    posY: Optional[float] = None
+    maxWordsPerLine: int = 4
 
 
 class ProjectState(BaseModel):
@@ -174,6 +272,7 @@ class ProjectState(BaseModel):
     projectName: str = "Untitled Project"
     youtubeUrl: str
     sourceVideo: SourceVideo
+    secondaryVideos: List[SecondaryVideo] = Field(default_factory=list)
     workspaceState: WorkspaceState = Field(default_factory=WorkspaceState)
     tracks: TracksState = Field(default_factory=TracksState)
     captionStyle: CaptionStyle = Field(default_factory=CaptionStyle)
@@ -214,6 +313,54 @@ class AiEditRequest(BaseModel):
     deep_think: bool = False
 
 
+class EditPlanCaptionStyle(BaseModel):
+    preset: Optional[Literal["karaoke", "bold_social", "yellow_highlight", "minimal"]] = None
+    font_family: Optional[str] = None
+    font_size: Optional[int] = Field(default=None, ge=12, le=72)
+    text_color: Optional[str] = None
+    highlight_color: Optional[str] = None
+    position: Optional[Literal["top", "middle", "bottom"]] = None
+    is_bold: Optional[bool] = None
+    pos_x: Optional[float] = Field(default=None, ge=0.08, le=0.92)
+    pos_y: Optional[float] = Field(default=None, ge=0.06, le=0.94)
+    max_words_per_line: Optional[int] = Field(default=None, ge=2, le=8)
+
+
+class EditPlanGlobalSettings(BaseModel):
+    aspect_ratio: Optional[Literal["16:9", "9:16", "1:1"]] = None
+    layout_mode: Literal["auto", "single_crop", "split_screen"] = "auto"
+    cut_dead_air: bool = False
+    intro_hook_text: Optional[str] = None
+    intro_hook_tts: bool = False
+    caption_style: Optional[EditPlanCaptionStyle] = None
+
+
+class SituationalRule(BaseModel):
+    condition: str
+    action_description: str
+    evidence_source: Literal["transcript", "audio_peaks", "vision", "none"] = "none"
+    evidence: Optional[str] = None
+    evidence_start: Optional[float] = None
+    evidence_end: Optional[float] = None
+    applied: bool = False
+
+
+class EditPlanTimelineAction(BaseModel):
+    tool_name: str
+    arguments: Dict[str, Any] = Field(default_factory=dict)
+    start: Optional[float] = None
+    end: Optional[float] = None
+    reason: Optional[str] = None
+
+
+class EditPlan(BaseModel):
+    global_settings: EditPlanGlobalSettings = Field(default_factory=EditPlanGlobalSettings)
+    situational_rules: List[SituationalRule] = Field(default_factory=list)
+    timeline_actions: List[EditPlanTimelineAction] = Field(default_factory=list)
+    split_screen: Optional[SplitScreenLayout] = None
+    timed_crops: List[VideoCropRect] = Field(default_factory=list)
+
+
 class AiEditResponse(BaseModel):
     message: str
     tool_calls: List[ToolCallSchema] = Field(default_factory=list)
@@ -221,6 +368,8 @@ class AiEditResponse(BaseModel):
     route_used: str = "groq"
     requires_confirmation: bool = False
     generated_assets: List[SfxAsset] = Field(default_factory=list)
+    edit_plan: Optional[EditPlan] = None
+    qa_report: Optional[Dict[str, Any]] = None
 
 
 class AutoCaptionsRequest(BaseModel):
@@ -444,21 +593,28 @@ SHARED_TOOLS_DEFINITIONS: List[Dict[str, Any]] = [
         "function": {
             "name": "add_caption",
             "description": (
-                "Adds a manual or TTS-ready intro hook caption block in SOURCE video seconds. "
-                "For an opening intro/teaser caption (e.g. 'Look at what this person is gonna do to get GTA VI'), "
-                "anchor start at clips[0].sourceStart (to sourceStart + 3.2) and set kind='intro_hook'."
+                "Adds a manual, intro hook, or visual commentary caption block in SOURCE video seconds. "
+                "For an opening intro/teaser caption, anchor start at clips[0].sourceStart (to sourceStart + 3.2) and set kind='intro_hook'. "
+                "For short punchy visual/action commentary describing what is happening on screen (2-6 words), set kind='commentary' anchored to the observed action timestamp."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "start": {"type": "number", "description": "Source timestamp start (seconds; use clips[0].sourceStart for intro hooks)."},
                     "end": {"type": "number", "description": "Source timestamp end (seconds)."},
-                    "text": {"type": "string", "description": "Caption or TTS-ready intro hook text."},
+                    "text": {"type": "string", "description": "Caption, visual commentary, or TTS-ready intro hook text."},
                     "kind": {
                         "type": "string",
-                        "enum": ["subtitle", "intro_hook"],
-                        "description": "Use 'intro_hook' for an opening teaser/hook caption previewing what happens next (TTS-ready); default 'subtitle'."
-                    }
+                        "enum": ["subtitle", "intro_hook", "commentary", "speech"],
+                        "description": "Use 'commentary' for visual/action commentary synced to on-screen events, 'intro_hook' for opening teaser captions, or 'subtitle'/'speech' for spoken captions."
+                    },
+                    "position": {
+                        "type": "string",
+                        "enum": ["top", "middle", "bottom"],
+                        "description": "Optional per-caption vertical lane override."
+                    },
+                    "pos_x": {"type": "number", "description": "Optional normalized horizontal anchor (0.08 to 0.92)."},
+                    "pos_y": {"type": "number", "description": "Optional normalized vertical anchor (0.06 to 0.94)."}
                 },
                 "required": ["start", "end", "text"]
             }
@@ -525,7 +681,10 @@ SHARED_TOOLS_DEFINITIONS: List[Dict[str, Any]] = [
                         "type": "string",
                         "enum": ["top", "middle", "bottom"]
                     },
-                    "is_bold": {"type": "boolean"}
+                    "is_bold": {"type": "boolean"},
+                    "pos_x": {"type": "number", "description": "Optional normalized horizontal caption anchor (0.08 to 0.92)."},
+                    "pos_y": {"type": "number", "description": "Optional normalized vertical caption anchor (0.06 to 0.94)."},
+                    "max_words_per_line": {"type": "integer", "description": "Maximum words per wrapped caption line (2 to 8, default 4)."}
                 }
             }
         }
@@ -701,12 +860,12 @@ SHARED_TOOLS_DEFINITIONS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "add_sfx_clip",
-            "description": "Places an uploaded custom MP3 sound effect onto the timeline SFX track.",
+            "description": "Places ANY sound effect from the live Available Custom MP3 SFX Library onto the timeline SFX track.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "start": {"type": "number", "description": "Timeline start timestamp (seconds)."},
-                    "asset_id": {"type": "string", "description": "Optional ID from the Available Custom MP3 SFX Library."},
+                    "asset_id": {"type": "string", "description": "Exact ID of any asset from the live Available Custom MP3 SFX Library."},
                     "sfx_name": {"type": "string", "description": "Optional name or tag search query to match an uploaded SFX."},
                     "trim_start": {"type": "number", "description": "Optional source audio start offset in seconds (>= 0) to skip leading audio."},
                     "duration": {"type": "number", "description": "Optional trimmed playback duration override in seconds."},
@@ -771,9 +930,165 @@ SHARED_TOOLS_DEFINITIONS: List[Dict[str, Any]] = [
                     "end": {
                         "type": "number",
                         "description": "Optional timeline end time in seconds when cropping only for a specific moment/while."
+                    },
+                    "fit_mode": {
+                        "type": "string",
+                        "enum": ["contain", "cover"],
+                        "description": "Scaling fit mode inside canvas: 'cover' fills frame without bars, 'contain' preserves full cropped rectangle."
                     }
                 },
                 "required": ["x", "y", "w", "h"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_split_screen",
+            "description": (
+                "Configures a 2-panel split-screen layout combining a top/left panel and a bottom/right panel. "
+                "Each panel can independently select source_id ('primary' or an uploaded secondary video id), "
+                "crop_enabled (false for full uncropped frame, true for custom normalized crop), fit_mode ('cover' or 'contain'), "
+                "and audio volume."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean", "description": "Whether split-screen is active."},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["vertical_stack", "vertical", "horizontal"],
+                        "description": "Layout orientation: 'vertical_stack'/'vertical' (top/bottom) or 'horizontal' (left/right)."
+                    },
+                    "top_ratio": {"type": "number", "description": "Fraction of canvas height/width for top/left panel (0.25 to 0.75, default 0.5)."},
+                    "top_panel": {
+                        "type": "object",
+                        "properties": {
+                            "source_id": {"type": "string", "description": "'primary' or secondary video ID."},
+                            "crop_enabled": {"type": "boolean", "description": "False = full uncropped frame; True = apply crop box."},
+                            "label": {"type": "string"},
+                            "volume": {"type": "number"},
+                            "crop": {
+                                "type": "object",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"},
+                                    "w": {"type": "number"},
+                                    "h": {"type": "number"},
+                                    "fit_mode": {"type": "string", "enum": ["contain", "cover"]}
+                                }
+                            }
+                        }
+                    },
+                    "bottom_panel": {
+                        "type": "object",
+                        "properties": {
+                            "source_id": {"type": "string", "description": "'primary' or secondary video ID."},
+                            "crop_enabled": {"type": "boolean", "description": "False = full uncropped frame; True = apply crop box."},
+                            "label": {"type": "string"},
+                            "volume": {"type": "number"},
+                            "crop": {
+                                "type": "object",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"},
+                                    "w": {"type": "number"},
+                                    "h": {"type": "number"},
+                                    "fit_mode": {"type": "string", "enum": ["contain", "cover"]}
+                                }
+                            }
+                        }
+                    },
+                    "top_crop": {
+                        "type": "object",
+                        "properties": {
+                            "x": {"type": "number"},
+                            "y": {"type": "number"},
+                            "w": {"type": "number"},
+                            "h": {"type": "number"},
+                            "fit_mode": {"type": "string", "enum": ["contain", "cover"]}
+                        }
+                    },
+                    "bottom_crop": {
+                        "type": "object",
+                        "properties": {
+                            "x": {"type": "number"},
+                            "y": {"type": "number"},
+                            "w": {"type": "number"},
+                            "h": {"type": "number"},
+                            "fit_mode": {"type": "string", "enum": ["contain", "cover"]}
+                        }
+                    },
+                    "start": {"type": "number", "description": "Optional timeline start time in seconds."},
+                    "end": {"type": "number", "description": "Optional timeline end time in seconds."}
+                },
+                "required": ["enabled"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_split_panel",
+            "description": (
+                "Updates ONLY one panel ('top' or 'bottom') of an existing or new split-screen layout "
+                "without overwriting or wiping the other panel's source, crop, or settings."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "panel": {
+                        "type": "string",
+                        "enum": ["top", "bottom"],
+                        "description": "Which panel to patch ('top' or 'bottom')."
+                    },
+                    "source_id": {"type": "string", "description": "Optional 'primary' or secondary video ID."},
+                    "crop_enabled": {"type": "boolean", "description": "Optional toggle for crop ON/OFF."},
+                    "crop": {
+                        "type": "object",
+                        "properties": {
+                            "x": {"type": "number"},
+                            "y": {"type": "number"},
+                            "w": {"type": "number"},
+                            "h": {"type": "number"},
+                            "fit_mode": {"type": "string", "enum": ["contain", "cover"]}
+                        }
+                    },
+                    "fit_mode": {"type": "string", "enum": ["contain", "cover"]},
+                    "label": {"type": "string"},
+                    "volume": {"type": "number", "description": "Audio gain 0.0 to 2.0."},
+                    "top_ratio": {"type": "number", "description": "Optional split ratio 0.25 to 0.75."}
+                },
+                "required": ["panel"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_timed_crops",
+            "description": "Sets a list of non-overlapping timed crop windows on the timeline.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "crops": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "x": {"type": "number"},
+                                "y": {"type": "number"},
+                                "w": {"type": "number"},
+                                "h": {"type": "number"},
+                                "start": {"type": "number"},
+                                "end": {"type": "number"},
+                                "fit_mode": {"type": "string", "enum": ["contain", "cover"]}
+                            },
+                            "required": ["x", "y", "w", "h", "start", "end"]
+                        }
+                    }
+                },
+                "required": ["crops"]
             }
         }
     },

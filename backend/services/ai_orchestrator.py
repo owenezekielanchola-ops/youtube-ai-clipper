@@ -15,11 +15,30 @@ from schemas import (
     SHARED_TOOLS_DEFINITIONS,
     AiEditResponse,
     CaptionItem,
+    CaptionStyle,
+    EditPlan,
+    EditPlanCaptionStyle,
+    EditPlanGlobalSettings,
+    EditPlanTimelineAction,
     ProjectState,
     SfxAsset,
+    SituationalRule,
+    SplitScreenLayout,
+    SplitScreenPanel,
     ToolCallSchema,
+    VideoCropRect,
 )
 from services.ai_racer import race_ai_candidates
+from services.canvas_geometry import (
+    compute_crop_iou,
+    get_split_panel_spec,
+    is_dual_source_split,
+    is_overlapping_split_crops,
+    is_overlapping_split_layout,
+    normalize_vision_box,
+    project_subject_crop_to_panel,
+    resolve_canvas_dimensions,
+)
 from services.model_registry import (
     get_gemini_models_chain,
     get_nvidia_fast_models_chain,
@@ -29,15 +48,23 @@ from services.model_registry import (
 )
 from services.nvidia_client import call_nvidia_chat, is_nvidia_configured
 from services.reference_style import clone_reference_style_for_project
-from services.sfx_library import find_best_matching_sfx, list_sfx_assets
+from services.sfx_library import (
+    build_live_sfx_catalog,
+    clamp_sfx_duration,
+    enforce_sfx_cooldown,
+    find_best_matching_sfx,
+    is_tts_asset,
+    list_sfx_assets,
+)
 from services.transcription import (
     build_captions_from_transcript,
     detect_pause_gaps,
     load_cached_transcript,
 )
-from services.tts_service import materialize_voiceover_tool_call
+from services.tts_service import materialize_voiceover_tool_call, pick_auto_tts_voice
 from services.visual_planner import (
     convert_visual_plan_to_tool_calls,
+    is_visual_commentary_caption_request,
     plan_visual_edits_with_gemini,
     should_use_visual_planner,
 )
@@ -220,6 +247,282 @@ def _has_phrase_or_word(text: str, phrases: Tuple[str, ...]) -> bool:
     return any(re.search(rf"\b{re.escape(p)}\b", text) for p in phrases)
 
 
+_STRUCTURED_SECTION_ALIASES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("aspect_ratio_framing", ("aspect ratio & framing", "aspect ratio and framing", "aspect ratio", "framing")),
+    ("clip_notes", ("clip notes", "clip context", "notes", "context")),
+    ("intro_hook_caption", ("intro hook caption", "opening hook caption")),
+    ("voiceover_tts_hook", ("voiceover / tts hook", "voiceover/tts hook", "voiceover hook", "tts hook", "voiceover")),
+    ("captions", ("captions", "subtitles")),
+    ("situational_edits", ("situational edits", "situational rules")),
+    ("sound_effects", ("sound effects", "sfx")),
+    ("restraint", ("restraint", "pacing")),
+)
+
+
+def parse_structured_prompt(prompt: str) -> Dict[str, str]:
+    """
+    Parses structured section headers such as:
+      ASPECT RATIO & FRAMING:, INTRO HOOK CAPTION:, VOICEOVER / TTS HOOK:,
+      CAPTIONS:, SITUATIONAL EDITS:, SOUND EFFECTS:, RESTRAINT:
+    Returns {} for normal free-form prompts.
+    """
+    if not prompt or not prompt.strip():
+        return {}
+    header_map: Dict[str, str] = {}
+    all_names: List[str] = []
+    for canonical, aliases in _STRUCTURED_SECTION_ALIASES:
+        for alias in aliases:
+            header_map[alias] = canonical
+            all_names.append(re.escape(alias))
+    all_names.sort(key=len, reverse=True)
+    header_re = re.compile(
+        rf"(?im)^[ \t]*(?:[#>*\-]+\s*)?({'|'.join(all_names)})[ \t]*:[ \t]*(.*)$"
+    )
+    sections: Dict[str, str] = {}
+    current_key: Optional[str] = None
+    buf: List[str] = []
+    for line in prompt.splitlines():
+        m = header_re.match(line)
+        if m:
+            if current_key is not None:
+                sections[current_key] = "\n".join(buf).strip()
+            raw_hdr = " ".join(m.group(1).strip().lower().split())
+            current_key = header_map.get(raw_hdr)
+            first_rest = (m.group(2) or "").strip()
+            buf = [first_rest] if first_rest else []
+        elif current_key is not None:
+            buf.append(line.strip())
+    if current_key is not None:
+        sections[current_key] = "\n".join(buf).strip()
+    return sections
+
+
+def parse_requested_aspect_ratio(prompt: str) -> Optional[str]:
+    """Deterministically extracts an explicit target aspect ratio from structured or free-form prompts."""
+    if not prompt or not prompt.strip():
+        return None
+    sections = parse_structured_prompt(prompt)
+    candidates = [sections["aspect_ratio_framing"], prompt] if "aspect_ratio_framing" in sections else [prompt]
+    for text in candidates:
+        low = (text or "").lower()
+        if (
+            "9:16" in low
+            or re.search(r"\b(?:vertical\s+short|vertical|youtube\s+shorts?|shorts?|reels?|tiktok)\b", low)
+        ):
+            return "9:16"
+        if "1:1" in low or re.search(r"\bsquare\b", low):
+            return "1:1"
+        if "16:9" in low or re.search(r"\b(?:landscape|widescreen|horizontal)\b", low):
+            return "16:9"
+    return None
+
+
+FRAMING_TOOL_NAMES = {
+    "set_video_crop",
+    "set_split_screen",
+    "update_split_panel",
+    "set_timed_crops",
+    "add_timed_crop",
+}
+
+_EXPLICIT_PRESERVE_FRAMING_RE = re.compile(
+    r"\b(?:"
+    r"keep\s+(?:my\s+|the\s+)?(?:current|existing|manual)?\s*(?:crop|framing|layout|split[\s-]?screen)"
+    r"|preserve\s+(?:my\s+|the\s+)?(?:current|existing|manual)?\s*(?:crop|framing|layout|split[\s-]?screen)"
+    r"|leave\s+(?:my\s+|the\s+)?(?:current\s+|existing\s+|manual\s+)?(?:crop|framing|layout|split[\s-]?screen)\s+(?:untouched|as[\s-]?is|alone|intact)"
+    r"|(?:crop|framing|layout|split[\s-]?screen)\s+untouched"
+    r"|(?:do\s+not|don't|never)\s+(?:alter|change|modify|overwrite|touch|replace|apply|adjust|reset|override)\s+(?:any\s+|my\s+|the\s+)?(?:current\s+|existing\s+|manual\s+)?(?:crop|framing|layout|split[\s-]?screen)"
+    r"|(?:do\s+not|don't)\s+apply\s+(?:or\s+change\s+)?(?:split[\s-]?screen|crop|refram\w*)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_AFFIRMATIVE_FRAMING_CHANGE_RE = re.compile(
+    r"\b(?:"
+    r"(?:re[\s-]?frame|reframe|uncrop|reset\s+crop|clear\s+crop|remove\s+(?:the\s+)?crop|full\s+frame)"
+    r"|(?:split[\s-]?screen|2[\s-]?panel|two[\s-]?panel|side[\s-]?by[\s-]?side|stacked|speaker\s+on\s+top)"
+    r"|(?:swap|flip)\s+(?:the\s+)?(?:top|bottom|panels?)"
+    r"|(?:disable|turn\s+off|remove|exit|close)\s+(?:the\s+)?(?:split[\s-]?screen|2[\s-]?panel)"
+    r"|(?:top|upper|bottom|lower)\s+(?:half|panel)"
+    r"|crop\s+(?:to|the|into|onto|on|both|center|webcam|facecam|speaker|subject|gameplay)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _prompt_requests_contain_fit(prompt: str) -> bool:
+    low = (prompt or "").lower()
+    return bool(
+        re.search(
+            r"\b(?:contain|letterbox(?:ed)?|black\s+bars?|uncropped|no\s+crop|fit\s+inside)\b",
+            low,
+        )
+    )
+
+
+def has_active_manual_framing(project_state: ProjectState) -> bool:
+    """Returns True when ProjectState already has a non-trivial crop, timed crops, or active split-screen."""
+    ws = project_state.workspaceState
+    if ws.splitScreen is not None and ws.splitScreen.enabled:
+        return True
+    if ws.timedCrops:
+        return True
+    crop = ws.crop
+    if crop is not None:
+        if (
+            float(crop.x) > 0.005
+            or float(crop.y) > 0.005
+            or float(crop.w) < 0.99
+            or float(crop.h) < 0.99
+            or getattr(crop, "fitMode", "contain") == "cover"
+        ):
+            return True
+    return False
+
+
+def should_preserve_manual_framing(prompt: str, project_state: ProjectState) -> bool:
+    """
+    Returns True when the user explicitly asks to keep/preserve framing untouched OR
+    when manual framing is already active and the prompt does not request a layout/crop change.
+    """
+    text = prompt or ""
+    if _EXPLICIT_PRESERVE_FRAMING_RE.search(text):
+        return True
+    if not has_active_manual_framing(project_state):
+        return False
+    return not bool(_AFFIRMATIVE_FRAMING_CHANGE_RE.search(text))
+
+
+def parse_tts_intent(prompt: str) -> Dict[str, Any]:
+    """
+    Strict TTS Gate (Default OFF):
+    Never triggers voiceover/TTS unless explicitly requested as spoken audio/voiceover/TTS,
+    and strictly disables TTS whenever NONE/OFF/no voiceover/caption-only is specified.
+    """
+    result: Dict[str, Any] = {
+        "enabled": False,
+        "explicit_text": None,
+        "voice": None,
+        "auto_voice": False,
+    }
+    if not prompt or not prompt.strip():
+        return result
+
+    sections = parse_structured_prompt(prompt)
+    vo_section = sections.get("voiceover_tts_hook")
+
+    def _extract_voice_and_text(text: str) -> None:
+        low_t = text.lower()
+        if re.search(r"\b(?:your\s+choice(?:\s+of\s+voice)?|auto(?:\s+voice)?)\b", low_t):
+            result["auto_voice"] = True
+            result["voice"] = None
+        else:
+            for v_id in ("af_bella", "af_heart", "af_nicole", "am_adam", "am_michael", "bf_emma", "bm_george"):
+                if v_id in low_t:
+                    result["voice"] = v_id
+                    break
+        quoted = re.search(r"[\"']([^\"']{4,180})[\"']", text)
+        if quoted:
+            cand = quoted.group(1).strip()
+            if cand.lower() not in {"auto", "enabled", "none", "your choice", "your choice of voice"}:
+                result["explicit_text"] = cand
+
+    if vo_section is not None:
+        sec_low = vo_section.lower()
+        if re.search(
+            r"\b(?:none|off|no|disabled|skip|caption[\s-]+only|no\s+voice[\s-]?over|no\s+tts)\b",
+            sec_low,
+        ):
+            return result
+        if re.search(
+            r"\b(?:enabled|on|yes|auto|add|generate|speak|voice[\s-]?over|tts|narrat)\b",
+            sec_low,
+        ) or re.search(r"[\"'][^\"']{4,180}[\"']", vo_section):
+            result["enabled"] = True
+            _extract_voice_and_text(vo_section)
+            if not result["voice"]:
+                result["auto_voice"] = True
+            return result
+        return result
+
+    low = prompt.lower()
+    negative_patterns = (
+        r"\bno\s+(?:spoken\s+)?(?:voice[\s-]?over|tts|narration|ai\s+voice)\b",
+        r"\bwithout\s+(?:a\s+)?(?:spoken\s+)?(?:voice[\s-]?over|tts|narration|ai\s+voice)\b",
+        r"\b(?:skip|disable|omit|avoid|don't\s+add|do\s+not\s+add)\s+(?:a\s+)?(?:voice[\s-]?over|tts|narration)\b",
+        r"\bintro\s+hook\s+caption\s+only\b",
+        r"\bcaption(?:s)?\s+only\b",
+    )
+    if any(re.search(pat, low) for pat in negative_patterns):
+        return result
+
+    positive_patterns = (
+        r"\b(?:add|create|generate|include|put|use|with)\s+(?:a\s+|an\s+)?(?:spoken\s+)?(?:voice[\s-]?over|tts|ai\s+voice|narration)\b",
+        r"\b(?:voice[\s-]?over|tts)\s+hook\b",
+        r"\bspoken\s+(?:intro|hook|narration)\b",
+        r"\btext[\s-]+to[\s-]+speech\b",
+        r"\bnarrate\b",
+        r"\bspeak\s+this\b",
+        r"\bread\s+it\s+out\b",
+    )
+    if any(re.search(pat, low) for pat in positive_patterns):
+        explicit_spoken = any(
+            re.search(pat, low)
+            for pat in (
+                r"\b(?:voice[\s-]?over|tts|text[\s-]+to[\s-]+speech|ai\s+voice|spoken|read\s+it\s+out|speak\s+this)\b",
+            )
+        )
+        if not explicit_spoken and is_visual_commentary_caption_request(prompt):
+            return result
+        result["enabled"] = True
+        _extract_voice_and_text(prompt)
+        if not result["voice"]:
+            result["auto_voice"] = True
+    return result
+
+
+def _build_clip_grounded_hook_text(
+    transcript: Optional[Dict[str, Any]],
+    project_state: ProjectState,
+) -> str:
+    """
+    Generates a concise 1-sentence opening voiceover hook (targeting ~1.5-3.0s spoken)
+    strictly grounded in the active clip's transcript or source title.
+    """
+    clips = project_state.tracks.clips or []
+    segments = (transcript or {}).get("segments") or []
+    active_texts: List[str] = []
+    if segments:
+        if clips:
+            c_min = min(float(c.sourceStart) for c in clips)
+            c_max = max(float(c.sourceEnd) for c in clips)
+            for seg in segments:
+                ss = float(seg.get("start", 0.0))
+                se = float(seg.get("end", ss))
+                if se >= c_min - 0.2 and ss <= c_max + 0.2:
+                    txt = " ".join(str(seg.get("text") or "").strip().split())
+                    if txt:
+                        active_texts.append(txt)
+        else:
+            for seg in segments[:4]:
+                txt = " ".join(str(seg.get("text") or "").strip().split())
+                if txt:
+                    active_texts.append(txt)
+
+    if active_texts:
+        lead = active_texts[0].rstrip(".!?")
+        words = lead.split()
+        if len(words) > 10:
+            lead = " ".join(words[:10])
+        if len(words) >= 4:
+            return f"Wait until you hear this: {lead}."
+    title = " ".join(str(project_state.sourceVideo.title or "").strip().split())
+    if title and "paste a youtube url" not in title.lower():
+        short_title = " ".join(title.split()[:7]).rstrip(".!?")
+        return f"Watch what happens in {short_title}!"
+    return "Watch closely to see what happens next!"
+
+
 def _should_use_gemini_viral_pipeline(prompt: str) -> bool:
     lowered = prompt.lower()
     return _has_phrase_or_word(lowered, VIRAL_FINDER_KEYWORDS)
@@ -284,6 +587,9 @@ def _classify_prompt_intent_with_ai(prompt: str) -> Tuple[str, str]:
         )
     )
     if _has_phrase_or_word(lowered, CAPCUT_EFFECT_KEYWORDS) and not explicit_clip_discovery:
+        return "timeline_edit", "keyword-fast-path"
+
+    if is_visual_commentary_caption_request(prompt) and not explicit_clip_discovery:
         return "timeline_edit", "keyword-fast-path"
 
     if _should_use_gemini_viral_pipeline(prompt):
@@ -882,26 +1188,36 @@ def _find_phrase_timeline_window(
 def _enrich_sfx_tool_calls(
     tool_calls: List[ToolCallSchema], sfx_assets: List[SfxAsset]
 ) -> List[ToolCallSchema]:
-    if not sfx_assets:
+    non_tts_assets = [a for a in (sfx_assets or []) if not is_tts_asset(a)]
+    if not sfx_assets and not tool_calls:
         return tool_calls
 
     enriched: List[ToolCallSchema] = []
     for tc in tool_calls:
         if tc.name == "add_sfx_clip":
             args = dict(tc.arguments or {})
-            asset_id = str(args.get("asset_id") or "").strip()
+            asset_id = str(args.get("asset_id") or args.get("sfx_id") or "").strip()
             query = str(args.get("sfx_name") or args.get("name") or "").strip()
+            url_val = str(args.get("url") or "").strip()
+            is_tts = is_tts_asset(query, url=url_val)
 
             chosen: Optional[SfxAsset] = next(
-                (a for a in sfx_assets if a.id == asset_id), None
+                (a for a in (sfx_assets or []) if a.id == asset_id), None
             )
-            if chosen is None:
-                if args.get("url") and str(args.get("url")).strip():
+            if chosen is not None and not is_tts:
+                is_tts = is_tts_asset(chosen)
+            if chosen is None and not is_tts:
+                if url_val:
+                    raw_dur = _to_float(args.get("duration"), 1.5)
+                    args["duration"] = clamp_sfx_duration(raw_dur, query, is_tts=False)
+                    vol = _to_float(args.get("volume"), 0.45)
+                    args["volume"] = round(max(0.1, min(0.65, vol)), 2)
                     enriched.append(
                         ToolCallSchema(id=tc.id, name=tc.name, arguments=args, reason=tc.reason)
                     )
                     continue
-                chosen = find_best_matching_sfx(sfx_assets, query)
+                if non_tts_assets:
+                    chosen = find_best_matching_sfx(non_tts_assets, query)
 
             if chosen is not None:
                 args["asset_id"] = chosen.id
@@ -919,15 +1235,25 @@ def _enrich_sfx_tool_calls(
                     args["trim_start"] = round(trim_val, 3)
                 max_avail = max(0.15, chosen.duration - trim_val)
                 raw_dur = _to_float(args.get("duration"), max_avail)
-                args["duration"] = round(
-                    max(0.15, min(max_avail, raw_dur if raw_dur > 0 else max_avail)),
-                    3,
+                bounded_dur = max(0.15, min(max_avail, raw_dur if raw_dur > 0 else max_avail))
+                args["duration"] = clamp_sfx_duration(
+                    bounded_dur,
+                    chosen.name,
+                    chosen.tags,
+                    chosen.description,
+                    is_tts=is_tts,
                 )
-                try:
-                    vol = float(args.get("volume", 0.85))
-                except (TypeError, ValueError):
-                    vol = 0.85
-                args["volume"] = round(max(0.0, min(2.0, vol)), 2)
+                if is_tts:
+                    vol = _to_float(args.get("volume"), 0.95)
+                    args["volume"] = round(max(0.2, min(1.0, vol)), 2)
+                else:
+                    vol = _to_float(args.get("volume"), 0.45)
+                    args["volume"] = round(max(0.1, min(0.65, vol)), 2)
+            elif not is_tts:
+                raw_dur = _to_float(args.get("duration"), 1.5)
+                args["duration"] = clamp_sfx_duration(raw_dur, query, is_tts=False)
+                vol = _to_float(args.get("volume"), 0.45)
+                args["volume"] = round(max(0.1, min(0.65, vol)), 2)
 
             enriched.append(
                 ToolCallSchema(
@@ -986,7 +1312,11 @@ def _enforce_crop_and_zoom_intent(
         k in lowered
         for k in ("reset crop", "uncrop", "full frame", "remove crop", "clear crop", "remove the crop")
     )
-    wants_crop = ("crop" in lowered) and not wants_reset_crop
+    preserve_framing = should_preserve_manual_framing(prompt, project_state)
+    wants_crop = ("crop" in lowered) and not wants_reset_crop and not preserve_framing
+    if preserve_framing:
+        wants_reset_crop = False
+        tool_calls = [tc for tc in tool_calls if tc.name not in FRAMING_TOOL_NAMES]
     wants_add_zoom = (
         any(k in lowered for k in ("zoom", "punch in", "punch-in"))
         and not wants_remove_zoom
@@ -1037,6 +1367,10 @@ def _enforce_crop_and_zoom_intent(
 
     if not wants_remove_zoom and not wants_crop and not wants_reset_crop:
         return tool_calls, None
+    if not _is_conditional_split_screen_prompt(prompt):
+        split_intent = parse_split_screen_intent(prompt, project_state)
+        if split_intent.get("is_split_request") or split_intent.get("is_followup_panel_update"):
+            return tool_calls, None
 
     clips = project_state.tracks.clips or []
     total_tl_dur = max(
@@ -1259,11 +1593,22 @@ def _enforce_crop_and_zoom_intent(
             return {"x": 0.58, "y": 0.52, "w": 0.42, "h": 0.48}
         if any(k in lowered for k in ("webcam", "facecam", "face cam", "streamer", "creator", "camera", "face")):
             return {"x": 0.0, "y": 0.0, "w": 0.42, "h": 0.48}
-        return {"x": 0.22, "y": 0.06, "w": 0.56, "h": 0.68}
+        eff_ar = parse_requested_aspect_ratio(prompt) or project_state.workspaceState.targetAspectRatio
+        out_w, out_h = resolve_canvas_dimensions(eff_ar)
+        return project_subject_crop_to_panel(
+            {"x": 0.25, "y": 0.05, "w": 0.5, "h": 0.9},
+            project_state.sourceVideo.width,
+            project_state.sourceVideo.height,
+            out_w,
+            out_h,
+            padding=0.0,
+        )
 
+    eff_crop_fit = "contain" if _prompt_requests_contain_fit(prompt) else "cover"
     existing_crop_tc = next((tc for tc in filtered_calls if tc.name == "set_video_crop"), None)
     if existing_crop_tc is None:
         crop_args: Dict[str, Any] = dict(_resolve_crop_box())
+        crop_args["fit_mode"] = eff_crop_fit
         if wants_timed_crop:
             cs, ce = _resolve_crop_time_window()
             crop_args["start"] = cs
@@ -1317,6 +1662,8 @@ def _enforce_crop_and_zoom_intent(
             c_args["start"] = cs
             c_args["end"] = ce
             added_note_parts.append(f"Timed crop active from {cs:.1f}s to {ce:.1f}s")
+        if "fit_mode" not in c_args and "fitMode" not in c_args:
+            c_args["fit_mode"] = eff_crop_fit
         existing_crop_tc.arguments = c_args
 
     return filtered_calls, ("; ".join(added_note_parts) if added_note_parts else None)
@@ -1396,6 +1743,7 @@ def _build_smart_sfx_tool_calls(
     3. Transcript mood beats and/or evenly spaced timeline beats for video-wide SFX prompts.
     4. Single playhead/phrase-matched SFX for targeted prompts.
     """
+    sfx_assets = [a for a in (sfx_assets or []) if not is_tts_asset(a)]
     if not sfx_assets:
         return []
 
@@ -1411,13 +1759,16 @@ def _build_smart_sfx_tool_calls(
     def _make_sfx_tc(
         asset: SfxAsset,
         start_sec: float,
-        volume: float = 0.85,
+        volume: float = 0.45,
         reason: Optional[str] = None,
     ) -> ToolCallSchema:
         clamped_start = round(
             max(0.0, min(max(0.0, total_tl_dur - 0.15), float(start_sec))), 2
         )
-        clamped_vol = round(max(0.1, min(2.0, float(volume))), 2)
+        clamped_vol = round(max(0.1, min(0.65, float(volume))), 2)
+        capped_dur = clamp_sfx_duration(
+            asset.duration, asset.name, asset.tags, asset.description, is_tts=False
+        )
         return ToolCallSchema(
             id=f"tc_{uuid.uuid4().hex[:8]}",
             name="add_sfx_clip",
@@ -1427,7 +1778,7 @@ def _build_smart_sfx_tool_calls(
                 "sfx_name": asset.name,
                 "name": asset.name,
                 "url": asset.url,
-                "duration": asset.duration,
+                "duration": capped_dur,
                 "volume": clamped_vol,
             },
             reason=reason,
@@ -1443,7 +1794,7 @@ def _build_smart_sfx_tool_calls(
             if not isinstance(step, dict) or step.get("action") != "add_sfx_clip":
                 continue
             p = dict(step.get("params") or {})
-            asset_id_hint = str(p.get("asset_id") or "").strip()
+            asset_id_hint = str(p.get("asset_id") or p.get("sfx_id") or "").strip()
             chosen = (
                 next((a for a in sfx_assets if a.id == asset_id_hint), None)
                 if asset_id_hint
@@ -1459,9 +1810,9 @@ def _build_smart_sfx_tool_calls(
             if chosen is None:
                 continue
             st = float(p.get("start", playhead))
-            if any(abs(st - ps) < 0.5 for ps in placed_starts):
+            if any(abs(st - ps) < 1.8 for ps in placed_starts):
                 continue
-            vol = float(p.get("volume", 0.85))
+            vol = float(p.get("volume", 0.45))
             reason_txt = str(step.get("reason") or f"Matched '{chosen.name}'").strip()[:160]
             sfx_calls.append(_make_sfx_tc(chosen, st, vol, reason_txt))
             used_ids.add(chosen.id)
@@ -1490,7 +1841,7 @@ def _build_smart_sfx_tool_calls(
             if chosen is None:
                 continue
             reason_txt = (m_desc or m_type or f"Matched '{chosen.name}'")[:160]
-            sfx_calls.append(_make_sfx_tc(chosen, ms, 0.85, reason_txt))
+            sfx_calls.append(_make_sfx_tc(chosen, ms, 0.45, reason_txt))
             used_ids.add(chosen.id)
             placed_starts.append(ms)
             if len(sfx_calls) >= 5:
@@ -1514,6 +1865,9 @@ def _build_smart_sfx_tool_calls(
             "matching",
             "sound effects",
             "audio effects",
+            "medium-heavy",
+            "heavy",
+            "medium",
         )
     )
     if wants_multi_sfx:
@@ -1579,7 +1933,7 @@ def _build_smart_sfx_tool_calls(
             if chosen is None:
                 continue
             sfx_calls.append(
-                _make_sfx_tc(chosen, ts, 0.85, f"Matched transcript beat: {txt[:90]}")
+                _make_sfx_tc(chosen, ts, 0.45, f"Matched transcript beat: {txt[:90]}")
             )
             used_ids.add(chosen.id)
             placed_starts.append(ts)
@@ -1613,7 +1967,7 @@ def _build_smart_sfx_tool_calls(
                     continue
                 sfx_calls.append(
                     _make_sfx_tc(
-                        chosen, bt, 0.85, f"Applicable SFX for timeline beat at {bt:.1f}s"
+                        chosen, bt, 0.45, f"Applicable SFX for timeline beat at {bt:.1f}s"
                     )
                 )
                 used_ids.add(chosen.id)
@@ -1629,8 +1983,304 @@ def _build_smart_sfx_tool_calls(
     s_start = round(phrase_win[0], 2) if phrase_win is not None else round(playhead, 2)
     chosen = find_best_matching_sfx(sfx_assets, prompt)
     if chosen is not None:
-        sfx_calls.append(_make_sfx_tc(chosen, s_start, 0.85, f"Placed '{chosen.name}' SFX"))
+        sfx_calls.append(_make_sfx_tc(chosen, s_start, 0.45, f"Placed '{chosen.name}' SFX"))
     return sfx_calls
+
+
+_PROFANITY_WORD_RE = re.compile(
+    r"^(?:fuck\w*|shit\w*|bitch\w*|asshole\w*|bastard\w*|cunt\w*|motherfuck\w*|bullshit\w*|goddamn\w*|damn\w*|piss\w*|wtf|stfu)$",
+    re.IGNORECASE,
+)
+
+
+def _is_explicit_full_video_mute(prompt: str) -> bool:
+    """True only when the user explicitly requests muting/removing audio for the entire video (ignoring negated prohibitions like 'never mute the entire clip')."""
+    lowered = (prompt or "").lower()
+    patterns = (
+        r"\b(?:mute|silence|remove|strip|kill|delete)\s+(?:the\s+)?(?:whole|entire|full|all)\s+(?:video|clip|audio|sound)\b",
+        r"\b(?:remove|strip|delete|kill)\s+all\s+(?:the\s+)?(?:audio|sound)\b",
+        r"\bmute\s+(?:everything|all\s+audio)\b",
+        r"\bno\s+audio\s+(?:at\s+all|for\s+the\s+(?:whole|entire|full)\s+(?:video|clip))\b",
+    )
+    negation_re = re.compile(r"\b(?:never|don'?t|do\s+not|not|avoid|without|no)\s*$", re.IGNORECASE)
+    for pat in patterns:
+        for m in re.finditer(pat, lowered):
+            prefix = lowered[max(0, m.start() - 28) : m.start()]
+            if not negation_re.search(prefix):
+                return True
+    return False
+
+
+def _is_conditional_audio_prompt(prompt: str) -> bool:
+    """True when mute/duck/censor instructions are conditional/situational rather than unconditional."""
+    lowered = (prompt or "").lower()
+    if re.search(
+        r"\b(?:if|when|whenever|only\s+if|only\s+when)\b[^;\n]{2,180}?(?:→|->|:|,|\bthen\b)[^;\n]{0,140}?\b(?:mute|bleep|censor|duck|lower|silence)\b",
+        lowered,
+    ):
+        return True
+    if re.search(r"\b(?:profanity|swear|swearing|curse|cursing|cuss|bleep|censor)\b", lowered):
+        return True
+    if re.search(
+        r"\b(?:never\s+mute\s+the\s+(?:entire|whole|full)|do\s+not\s+mute\s+the\s+(?:entire|whole|full)|"
+        r"briefly\s+(?:mute|duck|lower|silence)|(?:stunned\s+pause|unexpected\s+twist|abrupt\s+twist))\b",
+        lowered,
+    ) and re.search(r"\b(?:mute|duck|lower|silence)\b", lowered):
+        return True
+    return False
+
+
+def _detect_profanity_windows(
+    transcript: Optional[Dict[str, Any]],
+    clips: List[Any],
+    total_tl_dur: float,
+) -> List[Tuple[float, float, str]]:
+    """Finds timeline-aligned [start, end, word] windows (0.25s-1.0s) for spoken profanity."""
+    if not transcript:
+        return []
+    words = transcript.get("words") or []
+    raw_windows: List[Tuple[float, float, str]] = []
+    for w in words:
+        if not isinstance(w, dict):
+            continue
+        raw_txt = str(w.get("word") or "").strip()
+        clean_tok = re.sub(r"[^\w]+", "", raw_txt).lower()
+        if not clean_tok or not _PROFANITY_WORD_RE.match(clean_tok):
+            continue
+        ws = _to_float(w.get("start"), -1.0)
+        we = _to_float(w.get("end"), ws + 0.35)
+        if ws < 0.0:
+            continue
+        tl_s = _source_time_to_timeline(ws, clips) if clips else ws
+        if tl_s is None:
+            continue
+        dur = max(0.25, min(1.0, (we - ws) + 0.12))
+        st = round(max(0.0, tl_s - 0.04), 2)
+        en = round(min(total_tl_dur, min(st + 1.0, max(st + 0.25, st + dur))), 2)
+        if en > st + 0.15:
+            raw_windows.append((st, en, raw_txt))
+    return raw_windows
+
+
+def _is_conditional_speed_prompt(prompt: str) -> bool:
+    """True when speed / slow-mo instructions appear inside conditional IF/WHEN rules without an unconditional speed request."""
+    lowered = (prompt or "").lower()
+    if not re.search(r"\b(?:slow[\s-]?mo(?:tion)?|slow\s+down|speed\s+up|fast\s+forward|0\.\d+\s*x|[2-4](?:\.\d+)?\s*x)\b", lowered):
+        return False
+    rules = parse_situational_rules(prompt)
+    speed_rules = [
+        r
+        for r in rules
+        if re.search(
+            r"\b(?:slow[\s-]?mo(?:tion)?|slow\s+down|speed|faster|slower)\b|\b\d+(?:\.\d+)?\s*x\b",
+            r.action_description.lower(),
+        )
+    ]
+    if not speed_rules:
+        return bool(
+            re.search(
+                r"\b(?:if|when|whenever|only\s+if|only\s+when)\b[^;\n]{2,180}?(?:→|->|:|,|\bthen\b)[^;\n]{0,140}?\b(?:slow[\s-]?mo(?:tion)?|slow\s+down)\b",
+                lowered,
+            )
+        )
+    stripped = prompt
+    for r in rules:
+        stripped = stripped.replace(r.condition, " ").replace(r.action_description, " ")
+    st_low = stripped.lower()
+    has_unconditional = bool(
+        re.search(r"\b(?:slow[\s-]?mo(?:tion)?|slow\s+down|speed\s+up|fast\s+forward)\b", st_low)
+    )
+    return not has_unconditional
+
+
+def _requests_intro_slow_mo(prompt: str) -> bool:
+    """True only when the user explicitly requests slow-mo at the start/intro/0s of the clip."""
+    low = (prompt or "").lower()
+    if not re.search(r"\b(?:slow[\s-]?mo(?:tion)?|slow\s+down|0\.[2-9]\d*\s*x)\b", low):
+        return False
+    if re.search(
+        r"\b(?:slow[\s-]?mo(?:tion)?|slow\s+down|0\.[2-9]\d*\s*x)\b[^.;\n]{0,45}\b(?:at\s+(?:the\s+)?(?:start|beginning|intro|opening)|from\s+0(?:\.0+)?\s*s?|first\s+\d)",
+        low,
+    ):
+        return True
+    if re.search(
+        r"\b(?:at\s+(?:the\s+)?(?:start|beginning|intro|opening)|from\s+0(?:\.0+)?\s*s?|first\s+\d(?:\.\d+)?\s*s?)\b[^.;\n]{0,45}\b(?:slow[\s-]?mo(?:tion)?|slow\s+down|0\.[2-9]\d*\s*x)\b",
+        low,
+    ):
+        return True
+    range_m = re.search(
+        r"\b(?:slow[\s-]?mo(?:tion)?|slow\s+down|speed)\b[^.;\n]{0,35}?\b(?:from|at|between)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?\s*(?:to|and|-)\s*(\d+(?:\.\d+)?)",
+        low,
+    )
+    if range_m and float(range_m.group(1)) < 1.5:
+        return True
+    return False
+
+
+def enforce_speed_edit_safety(
+    tool_calls: List[ToolCallSchema],
+    project_state: ProjectState,
+    prompt: str = "",
+    evaluated_rules: Optional[List[SituationalRule]] = None,
+) -> List[ToolCallSchema]:
+    """
+    Grounds `set_clip_speed` calls and protects clip openings:
+    - Drops conditional slow-mo if situational speed rules had zero grounded evidence.
+    - Drops slow-mo (< 1.0x) placed in the opening 1.5s unless explicitly requested at intro/start.
+    - Drops whole-clip slow-mo on conditional prompts and caps conditional bursts to 0.5s–2.0s.
+    """
+    if not tool_calls:
+        return []
+
+    clips = project_state.tracks.clips or []
+    total_tl_dur = max(
+        0.5,
+        sum(float(c.duration) for c in clips)
+        if clips
+        else float(project_state.sourceVideo.originalDuration or 10.0),
+    )
+    is_cond_speed = _is_conditional_speed_prompt(prompt)
+    allow_intro_slow = _requests_intro_slow_mo(prompt)
+
+    speed_rules_ungrounded = False
+    if evaluated_rules:
+        speed_rules = [
+            r
+            for r in evaluated_rules
+            if re.search(
+                r"\b(?:slow[\s-]?mo(?:tion)?|slow\s+down|speed|faster|slower)\b|\b0?\.\d+\s*x\b",
+                r.action_description.lower(),
+            )
+        ]
+        if speed_rules and all(not r.applied for r in speed_rules) and is_cond_speed:
+            speed_rules_ungrounded = True
+
+    out: List[ToolCallSchema] = []
+    for tc in tool_calls:
+        if tc.name != "set_clip_speed":
+            out.append(tc)
+            continue
+        args = dict(tc.arguments or {})
+        spd = _to_float(args.get("speed"), 1.0)
+        is_slow = spd < 0.98
+
+        if is_slow and speed_rules_ungrounded:
+            continue
+
+        if args.get("start_time") is None or args.get("end_time") is None:
+            if is_slow and is_cond_speed:
+                continue
+            out.append(tc)
+            continue
+
+        st = max(0.0, min(total_tl_dur, _to_float(args.get("start_time"), 0.0)))
+        en = max(st, min(total_tl_dur, _to_float(args.get("end_time"), st)))
+        if en - st < 0.25:
+            continue
+
+        if is_slow and st < 1.5 and not allow_intro_slow:
+            continue
+
+        if is_slow and is_cond_speed:
+            dur = en - st
+            if dur > 2.0:
+                en = round(min(total_tl_dur, st + 1.5), 2)
+            elif dur < 0.5:
+                en = round(min(total_tl_dur, st + 0.8), 2)
+            if en - st < 0.5:
+                continue
+            args["start_time"] = round(st, 2)
+            args["end_time"] = round(en, 2)
+
+        out.append(ToolCallSchema(id=tc.id, name=tc.name, arguments=args, reason=tc.reason))
+    return out
+
+
+def enforce_audio_edit_safety(
+    tool_calls: List[ToolCallSchema],
+    project_state: ProjectState,
+    prompt: str = "",
+) -> List[ToolCallSchema]:
+    """
+    Safety guard on `edit_video_audio` calls:
+    - Under conditional rules, caps any single mute (profanity/censor) at <= 1.0s and any
+      single duck at <= 1.5s (dropping oversized multi-second chunks).
+    - Unless the user explicitly asked to mute the entire video, drops any mute or
+      heavily-ducked (volume <= 0.15) edit exceeding 20% of clip duration or pushing
+      cumulative muted/heavily-ducked duration above 20% of clip duration.
+    """
+    if not tool_calls or _is_explicit_full_video_mute(prompt):
+        return list(tool_calls)
+
+    clips = project_state.tracks.clips or []
+    total_tl_dur = max(
+        0.5,
+        sum(float(c.duration) for c in clips)
+        if clips
+        else float(project_state.sourceVideo.originalDuration or 10.0),
+    )
+    is_cond = _is_conditional_audio_prompt(prompt)
+    max_single_mute = 0.20 * total_tl_dur
+    max_total_mute = 0.20 * total_tl_dur
+
+    out: List[ToolCallSchema] = []
+    kept_mute_intervals: List[Tuple[float, float]] = []
+
+    def _merged_len(intervals: List[Tuple[float, float]]) -> float:
+        if not intervals:
+            return 0.0
+        ordered = sorted(intervals, key=lambda x: x[0])
+        merged: List[List[float]] = [[ordered[0][0], ordered[0][1]]]
+        for s, e in ordered[1:]:
+            if s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        return sum(e - s for s, e in merged)
+
+    for tc in tool_calls:
+        if tc.name != "edit_video_audio":
+            out.append(tc)
+            continue
+        args = dict(tc.arguments or {})
+        s = max(0.0, min(total_tl_dur, _to_float(args.get("start"), 0.0)))
+        e = max(s, min(total_tl_dur, _to_float(args.get("end"), s)))
+        dur = e - s
+        if dur <= 0.05:
+            continue
+        vol = _to_float(args.get("volume"), 0.0 if args.get("muted", True) else 0.25)
+        is_mute = bool(args.get("muted", True)) or vol <= 0.001
+        is_heavy_mute = is_mute or vol <= 0.15
+        lbl_low = str(args.get("label") or "").lower()
+        reason_low = str(tc.reason or "").lower()
+        is_voiceover = "voiceover" in lbl_low or "voiceover" in reason_low
+
+        if is_cond and not is_voiceover:
+            if is_mute:
+                if dur > 2.5:
+                    continue
+                if dur > 1.0:
+                    e = round(min(total_tl_dur, s + 1.0), 2)
+                    args["end"] = e
+                    dur = e - s
+            elif vol < 0.95:
+                if dur > 3.0:
+                    continue
+                if dur > 1.5:
+                    e = round(min(total_tl_dur, s + 1.5), 2)
+                    args["end"] = e
+                    dur = e - s
+
+        if is_heavy_mute and not is_voiceover:
+            if dur > max_single_mute:
+                continue
+            candidate_intervals = kept_mute_intervals + [(s, e)]
+            if _merged_len(candidate_intervals) > max_total_mute:
+                continue
+            kept_mute_intervals.append((s, e))
+
+        out.append(ToolCallSchema(id=tc.id, name=tc.name, arguments=args, reason=tc.reason))
+    return out
 
 
 def _resolve_audio_edit_intent(
@@ -1714,6 +2364,9 @@ def _resolve_audio_edit_intent(
     )
     playhead = max(0.0, float(project_state.workspaceState.playheadPosition or 0.0))
 
+    explicit_full_mute = _is_explicit_full_video_mute(prompt)
+    is_conditional_audio = _is_conditional_audio_prompt(prompt)
+
     range_m = re.search(
         r"\b(?:from|at|between)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?\s*(?:to|and|-)\s*(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?\b",
         lowered,
@@ -1726,14 +2379,52 @@ def _resolve_audio_edit_intent(
         lowered,
     )
     for_n_m = re.search(r"\bfor\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\b", lowered)
+    has_audio_scoped_range = bool(
+        re.search(
+            r"\b(?:mute|duck|lower|silence|volume|audio)\b[^.;\n]{0,30}?\b(?:from|at|between|first|starting)\s+\d",
+            lowered,
+        )
+    )
 
-    if range_m:
+    if is_conditional_audio and not explicit_full_mute and not has_audio_scoped_range:
+        if re.search(r"\b(?:profanity|swear|swearing|curse|cursing|cuss|bleep|censor)\b", lowered):
+            prof_windows = _detect_profanity_windows(transcript, clips, total_tl_dur)
+            if not prof_windows:
+                return None
+            prof_calls = [
+                ToolCallSchema(
+                    id=f"tc_{uuid.uuid4().hex[:8]}",
+                    name="edit_video_audio",
+                    arguments={
+                        "start": st,
+                        "end": en,
+                        "muted": True,
+                        "volume": 0.0,
+                        "label": "Mute profanity",
+                    },
+                    reason=f"Muted detected profanity ({st:.2f}s–{en:.2f}s)",
+                )
+                for st, en, _tok in prof_windows
+            ]
+            prof_calls = enforce_audio_edit_safety(prof_calls, project_state, prompt=prompt)
+            if not prof_calls:
+                return None
+            return (
+                prof_calls,
+                f"Muted {len(prof_calls)} detected profanity segment(s)",
+                False,
+            )
+        return None
+
+    if range_m and (not is_conditional_audio or has_audio_scoped_range):
         s_t = max(0.0, min(total_tl_dur - 0.15, float(range_m.group(1))))
         e_t = min(total_tl_dur, max(s_t + 0.15, float(range_m.group(2))))
-    elif first_n_m:
+    elif first_n_m and (not is_conditional_audio or has_audio_scoped_range):
         s_t = 0.0
         e_t = min(total_tl_dur, max(0.2, float(first_n_m.group(1))))
-    elif any(k in lowered for k in ("whole", "entire", "all video", "full video", "full audio", "all audio", "everything")):
+    elif explicit_full_mute or (
+        not is_audio_cut and re.search(r"\b(?:whole|entire|full)\s+(?:video|clip|audio)\b", lowered)
+    ):
         s_t = 0.0
         e_t = total_tl_dur
     else:
@@ -1782,7 +2473,7 @@ def _resolve_audio_edit_intent(
         is_audio_cut
         and not re.search(r"\b(video|footage|clip|frames?|pause|silence)\b", lowered)
     )
-    return (
+    resolved_calls = enforce_audio_edit_safety(
         [
             ToolCallSchema(
                 id=f"tc_{uuid.uuid4().hex[:8]}",
@@ -1797,9 +2488,210 @@ def _resolve_audio_edit_intent(
                 reason=note,
             )
         ],
+        project_state,
+        prompt=prompt,
+    )
+    if not resolved_calls:
+        return None
+    return (
+        resolved_calls,
         note,
         strip_cuts,
     )
+
+
+def _extract_caption_clause(prompt: str, is_drawing_context: bool) -> str:
+    if not is_drawing_context:
+        return prompt
+    clauses = re.split(r"[.;,\n]+|\band\b", prompt, flags=re.IGNORECASE)
+    cap_clauses = [
+        c.strip()
+        for c in clauses
+        if any(
+            k in c.lower()
+            for k in (
+                "caption",
+                "subtitle",
+                "text",
+                "font",
+                "highlight",
+                "karaoke",
+                "bold social",
+                "minimal",
+                "position",
+                "words per line",
+            )
+        )
+    ]
+    return " ".join(cap_clauses) if cap_clauses else ""
+
+
+def _parse_caption_style_from_prompt(
+    prompt: str,
+    current_style: Optional[CaptionStyle] = None,
+    is_drawing_context: bool = False,
+) -> Dict[str, Any]:
+    """
+    Dynamically parses caption styling from ANY user prompt (structured sections,
+    markdown bullets, key=value pairs, or free-form natural language):
+    - Preserves explicit numeric font_size (12-72), max_words_per_line (2-8),
+      preset, font_family, is_bold, text_color, highlight_color, and position.
+    - Clears stale pos_x/pos_y overrides when a named position ('top'/'middle'/'bottom')
+      is requested without explicit numeric coordinates.
+    - Scopes position & color parsing so layout phrases ('speaker on top')
+      or drawing colors ('draw a red arrow') never corrupt caption style.
+    """
+    sections = parse_structured_prompt(prompt)
+    structured_captions = sections.get("captions", "").strip()
+    parse_text = structured_captions if structured_captions else prompt
+    lowered = parse_text.lower()
+    cap_clause = _extract_caption_clause(parse_text, is_drawing_context and not structured_captions)
+    cur_font_size = int(getattr(current_style, "fontSize", 28) or 28)
+    desired: Dict[str, Any] = {}
+
+    preset_kv = re.search(
+        r"\bpreset\s*(?:is|to|as|=|:)?\s*(karaoke|bold[\s_-]?social|yellow[\s_-]?highlight|minimal)\b",
+        lowered,
+    )
+    if preset_kv:
+        desired["preset"] = re.sub(r"[\s-]+", "_", preset_kv.group(1))
+    elif "karaoke" in lowered:
+        desired["preset"] = "karaoke"
+    elif "bold social" in lowered or "bold_social" in lowered or "uppercase" in lowered:
+        desired["preset"] = "bold_social"
+    elif "minimal" in lowered:
+        desired["preset"] = "minimal"
+    elif "yellow highlight" in lowered or "yellow_highlight" in lowered:
+        desired["preset"] = "yellow_highlight"
+
+    for font_name in ("Inter", "Montserrat", "Impact", "Poppins", "Arial"):
+        if re.search(rf"\b{font_name.lower()}\b", lowered):
+            desired["font_family"] = font_name
+            break
+
+    bold_kv = re.search(r"\b(?:is_?bold|bold)\s*[=:]\s*(true|false|yes|no|on|off|1|0)\b", lowered)
+    if bold_kv:
+        desired["is_bold"] = bold_kv.group(1) in {"true", "yes", "on", "1"}
+    elif any(k in lowered for k in ("unbold", "not bold", "no bold", "regular font", "regular text")):
+        desired["is_bold"] = False
+    elif re.search(r"\bbold\b", lowered):
+        desired["is_bold"] = True
+
+    # Explicit numeric font size parsing (e.g. "font size 36", "font_size=32", "36px", "size 42")
+    font_size_m = re.search(
+        r"\b(?:font[\s_-]*size|text[\s_-]*size|caption[\s_-]*size|subtitle[\s_-]*size|size)\s*(?:is|to|of|=|:)?\s*(\d{1,2})\s*(?:px|pt)?\b",
+        lowered,
+    ) or re.search(r"\b(\d{1,2})\s*(?:px|pt)\b", lowered)
+    if font_size_m:
+        desired["font_size"] = max(12, min(72, int(font_size_m.group(1))))
+    elif "bigger" in lowered or "larger" in lowered or "increase font" in lowered:
+        desired["font_size"] = min(48, cur_font_size + 6)
+    elif "smaller" in lowered or "decrease font" in lowered:
+        desired["font_size"] = max(16, cur_font_size - 6)
+
+    words_kv = re.search(
+        r"\bmax[\s_-]*words[\s_-]*per[\s_-]*line\s*(?:is|to|of|=|:)?\s*(\d)\b",
+        lowered,
+    )
+    words_m = words_kv or re.search(
+        r"\b(?:max(?:imum)?\s+)?(\d)\s+words?\s*(?:per\s+line|/\s*line)\b",
+        lowered,
+    )
+    if words_m:
+        desired["max_words_per_line"] = max(2, min(8, int(words_m.group(1))))
+
+    # Strip layout phrases ("speaker on top", "webcam at bottom") before position matching
+    pos_scan = re.sub(
+        r"\b(?:speaker|webcam|facecam|cam|camera|creator|person|gameplay|video)\s+(?:on|at|in)\s+(?:the\s+)?(?:top|bottom|middle|center)\b",
+        " ",
+        lowered,
+    )
+    pos_match = (
+        re.search(
+            r"\bposition\s*(?:is|to|at|=|:)?\s*(?:in\s+the\s+|at\s+the\s+)?(top|middle|center|bottom)\b",
+            pos_scan,
+        )
+        or re.search(
+            r"\b(?:caption|captions|subtitle|subtitles|text)\b[^.;\n]{0,65}?\b(?:at\s+the\s+|in\s+the\s+|on\s+the\s+|position\s*[=:]?\s*)(top|middle|center|bottom)\b",
+            pos_scan,
+        )
+        or re.search(
+            r"\b(?:put|move|place|align)\s+(?:the\s+)?(?:caption|captions|subtitle|subtitles|text)\b[^.;,\n]{0,30}?\b(top|middle|center|bottom)\b",
+            pos_scan,
+        )
+        or re.search(
+            r"\b(top|middle|center|bottom)\s+(?:caption|captions|subtitle|subtitles)\b",
+            pos_scan,
+        )
+    )
+    if pos_match:
+        raw_pos = pos_match.group(1).lower()
+        desired["position"] = "middle" if raw_pos == "center" else raw_pos
+
+    has_explicit_numeric_pos = bool(
+        re.search(r"\b(?:pos_?[xy]|pos[XY])\s*(?:=|:)\s*\d", lowered)
+    )
+    if "position" in desired and not has_explicit_numeric_pos:
+        desired["pos_x"] = None
+        desired["pos_y"] = None
+
+    color_source = (
+        structured_captions
+        if structured_captions
+        else (cap_clause if (is_drawing_context and cap_clause) else ("" if is_drawing_context else prompt))
+    )
+    if color_source:
+        cs_low = color_source.lower()
+        hl_m = re.search(
+            r"(?:highlight(?:[\s_-]*(?:color|hex))?\s*(?:to|as|in|=|:)?\s*(#[0-9a-f]{3,6}|[a-z]+)|"
+            r"(#[0-9a-f]{3,6}|[a-z]+)\s+highlight)",
+            cs_low,
+        )
+        if hl_m:
+            hl_raw = hl_m.group(1) or hl_m.group(2)
+            hl_hex = _normalize_color_to_hex(hl_raw)
+            if hl_hex:
+                desired["highlight_color"] = hl_hex
+
+        text_kv = re.search(
+            r"\b(?:text[\s_-]*(?:color|hex)|caption[\s_-]*(?:color|hex)|font[\s_-]*(?:color|hex))\s*(?:is|to|as|in|=|:)?\s*(#[0-9a-f]{3,6}|[a-z]+)\b",
+            cs_low,
+        )
+        if text_kv:
+            t_hex = _normalize_color_to_hex(text_kv.group(1))
+            if t_hex:
+                desired["text_color"] = t_hex
+        else:
+            color_hit = _extract_color_from_prompt(color_source)
+            if color_hit is not None:
+                c_name, c_hex = color_hit
+                only_highlight = "highlight" in cs_low and not any(
+                    k in cs_low
+                    for k in (
+                        "text color",
+                        "text_color",
+                        "text_hex",
+                        "caption to",
+                        "captions to",
+                        "change the caption",
+                        "make the text",
+                        "text to",
+                        "white text",
+                        "black text",
+                        "yellow text",
+                    )
+                )
+                if only_highlight:
+                    desired.setdefault("highlight_color", c_hex)
+                else:
+                    desired["text_color"] = c_hex
+                    if any(
+                        k in cs_low
+                        for k in ("all " + c_name, "whole caption", "both", "solid " + c_name)
+                    ):
+                        desired["highlight_color"] = c_hex
+
+    return desired
 
 
 def _enforce_caption_and_timeline_tools(
@@ -1847,7 +2739,7 @@ def _enforce_caption_and_timeline_tools(
                     args["color"] = norm_dc
             tc.arguments = args
 
-    # 2. Enforce caption color & style requests ("change the caption to black", "make the text black and Impact font", etc.)
+    # 2. Enforce caption color & style requests (works even when combined with drawing instructions)
     is_drawing_request = any(
         re.search(rf"\b{w}\b", lowered)
         for w in ("draw", "arrow", "circle", "box", "rect", "rectangle", "line")
@@ -1873,62 +2765,52 @@ def _enforce_caption_and_timeline_tools(
                 "make the text",
                 "text to",
                 "font",
+                "font size",
                 "karaoke",
                 "bold social",
                 "minimal",
                 "unbold",
                 "bold text",
+                "words per line",
             )
         )
     )
 
     color_hit = _extract_color_from_prompt(prompt)
-    if mentions_caption_or_color and not is_drawing_request and not is_overlay_request:
-        desired_style: Dict[str, Any] = {}
-        if "karaoke" in lowered:
-            desired_style["preset"] = "karaoke"
-        elif "bold social" in lowered or "uppercase" in lowered:
-            desired_style["preset"] = "bold_social"
-        elif "minimal" in lowered:
-            desired_style["preset"] = "minimal"
-        elif "yellow highlight" in lowered:
-            desired_style["preset"] = "yellow_highlight"
-
-        for font_name in ("Inter", "Montserrat", "Impact", "Poppins", "Arial"):
-            if re.search(rf"\b{font_name.lower()}\b", lowered):
-                desired_style["font_family"] = font_name
-                break
-
-        if any(k in lowered for k in ("unbold", "not bold", "no bold", "regular font", "regular text")):
-            desired_style["is_bold"] = False
-        elif re.search(r"\bbold\b", lowered):
-            desired_style["is_bold"] = True
-
-        if color_hit is not None:
-            c_name, c_hex = color_hit
-            only_highlight = "highlight" in lowered and not any(
-                k in lowered for k in ("text color", "caption to", "captions to", "change the caption", "make the text", "text to")
-            )
-            if only_highlight:
-                desired_style["highlight_color"] = c_hex
-            else:
-                desired_style["text_color"] = c_hex
-                if any(k in lowered for k in ("all " + c_name, "whole caption", "both", "solid " + c_name)):
-                    desired_style["highlight_color"] = c_hex
-
-        if "top" in lowered and any(k in lowered for k in ("caption", "subtitle", "text", "put", "move", "position")):
-            desired_style["position"] = "top"
-        elif ("middle" in lowered or "center" in lowered) and any(
-            k in lowered for k in ("caption", "subtitle", "text", "put", "move", "position")
-        ):
-            desired_style["position"] = "middle"
-        elif "bottom" in lowered and any(k in lowered for k in ("caption", "subtitle", "text", "put", "move", "position")):
-            desired_style["position"] = "bottom"
-
-        if "bigger" in lowered or "larger" in lowered or "increase font" in lowered:
-            desired_style["font_size"] = min(48, int(project_state.captionStyle.fontSize) + 6)
-        elif "smaller" in lowered or "decrease font" in lowered:
-            desired_style["font_size"] = max(16, int(project_state.captionStyle.fontSize) - 6)
+    is_commentary_req = is_visual_commentary_caption_request(prompt)
+    has_explicit_style_kw = any(
+        k in lowered
+        for k in (
+            "text color",
+            "font color",
+            "highlight color",
+            "change color",
+            "color to",
+            "colour",
+            "make the text",
+            "text to",
+            "font",
+            "font size",
+            "karaoke",
+            "bold social",
+            "minimal",
+            "unbold",
+            "bold text",
+            "words per line",
+        )
+    ) or color_hit is not None
+    should_parse_caption_style = (
+        mentions_caption_or_color
+        and not is_overlay_request
+        and (not is_commentary_req or has_explicit_style_kw)
+        and (not is_drawing_request or has_caption_word or any(k in lowered for k in ("font", "karaoke", "bold social", "minimal", "text color", "highlight color", "words per line")))
+    )
+    if should_parse_caption_style:
+        desired_style = _parse_caption_style_from_prompt(
+            prompt,
+            project_state.captionStyle,
+            is_drawing_context=is_drawing_request,
+        )
 
         if desired_style:
             existing_style_tc = next((tc for tc in calls if tc.name == "change_caption_style"), None)
@@ -1941,17 +2823,28 @@ def _enforce_caption_and_timeline_tools(
                         reason="Updated caption style as requested",
                     )
                 )
-                if color_hit is not None:
+                if color_hit is not None and not is_drawing_request:
                     notes.append(f"Changed caption color to {color_hit[0]} ({color_hit[1]})")
                 else:
                     notes.append("Updated caption style")
             else:
                 merged_args = dict(existing_style_tc.arguments or {})
                 for k, v in desired_style.items():
-                    if merged_args.get(k) is None:
+                    if merged_args.get(k) is None or k in {
+                        "preset",
+                        "font_family",
+                        "font_size",
+                        "text_color",
+                        "highlight_color",
+                        "is_bold",
+                        "position",
+                        "pos_x",
+                        "pos_y",
+                        "max_words_per_line",
+                    }:
                         merged_args[k] = v
                 existing_style_tc.arguments = merged_args
-                if color_hit is not None:
+                if color_hit is not None and not is_drawing_request:
                     notes.append(f"Changed caption color to {color_hit[0]} ({color_hit[1]})")
 
             # If no captions exist on timeline yet, auto-generate them so the user sees their styled captions
@@ -2023,7 +2916,7 @@ def _enforce_caption_and_timeline_tools(
         )
         notes.append(f"Removed {len(active_pauses)} pause gap(s)")
 
-    # 5. Enforce speed change when user asks to speed up / slow down and LLM omitted set_clip_speed
+    # 5. Enforce speed change when user asks to speed up / slow down unconditionally and LLM omitted set_clip_speed
     has_speed_word = any(
         k in lowered
         for k in ("speed", "fast", "slow", "playback", "tempo", "faster", "slower", "timelapse", "time-lapse")
@@ -2035,11 +2928,14 @@ def _enforce_caption_and_timeline_tools(
         else None
     )
     wants_speed = bool(
-        speed_match
-        or any(
-            k in lowered
-            for k in ("speed up", "fast forward", "slow down", "slow motion", "slow-mo", "slowmo")
+        (
+            speed_match
+            or any(
+                k in lowered
+                for k in ("speed up", "fast forward", "slow down", "slow motion", "slow-mo", "slowmo")
+            )
         )
+        and not _is_conditional_speed_prompt(prompt)
     )
     if wants_speed and not any(tc.name == "set_clip_speed" for tc in calls):
         if speed_match:
@@ -2061,6 +2957,29 @@ def _enforce_caption_and_timeline_tools(
                     )
                 )
             notes.append(f"Set clip speed to {target_spd}x")
+        elif target_spd < 0.98:
+            allow_intro = _requests_intro_slow_mo(prompt)
+            picked_win: Optional[Tuple[float, float]] = None
+            if visual_plan and visual_plan.get("detected_moments"):
+                for mom in visual_plan["detected_moments"]:
+                    ms = float(mom.get("start", 0.0))
+                    me = float(mom.get("end", ms + 1.2))
+                    if ms >= (0.0 if allow_intro else 1.5):
+                        picked_win = (round(ms, 2), round(min(total_tl_dur, max(ms + 0.8, min(ms + 1.5, me))), 2))
+                        break
+            if picked_win is None and (playhead >= 1.5 or allow_intro) and total_tl_dur > 1.5:
+                s_t = min(max(0.0, total_tl_dur - 1.2), playhead)
+                e_t = min(total_tl_dur, max(s_t + 0.8, s_t + 1.5))
+                picked_win = (round(s_t, 2), round(e_t, 2))
+            if picked_win is not None and picked_win[1] - picked_win[0] >= 0.5:
+                calls.append(
+                    ToolCallSchema(
+                        id=f"tc_{uuid.uuid4().hex[:8]}",
+                        name="set_clip_speed",
+                        arguments={"start_time": picked_win[0], "end_time": picked_win[1], "speed": target_spd},
+                    )
+                )
+                notes.append(f"Set {picked_win[0]:.1f}s–{picked_win[1]:.1f}s speed to {target_spd}x")
         else:
             s_t = min(max(0.0, total_tl_dur - 1.5), playhead)
             e_t = min(total_tl_dur, max(s_t + 0.5, s_t + 4.0))
@@ -2182,6 +3101,38 @@ def _enforce_caption_and_timeline_tools(
             calls.extend(audio_calls)
             notes.append(audio_note)
 
+    # 8. Visual Action / Commentary Captions (strictly grounded in Vision frames — zero canned fallback)
+    if is_commentary_req:
+        explicit_delete_speech = bool(
+            re.search(
+                r"\b(?:remove|delete|clear|replace|overwrite)\b.{0,25}\b(?:existing|speech|spoken|auto)?\s*(?:captions?|subtitles?)\b",
+                lowered,
+            )
+        )
+        if not explicit_delete_speech:
+            calls = [tc for tc in calls if tc.name != "delete_caption"]
+        has_commentary_call = any(
+            tc.name == "add_caption"
+            and str((tc.arguments or {}).get("kind") or (tc.arguments or {}).get("caption_kind") or "").lower() == "commentary"
+            for tc in calls
+        )
+        if not has_commentary_call and visual_plan:
+            vp_calls = convert_visual_plan_to_tool_calls(
+                visual_plan, sfx_assets, project_state=project_state
+            )
+            commentary_calls = [
+                tc
+                for tc in vp_calls
+                if tc.name == "add_caption"
+                and str((tc.arguments or {}).get("kind") or "").lower() == "commentary"
+                and str((tc.arguments or {}).get("text") or "").strip()
+            ]
+            if commentary_calls:
+                calls.extend(commentary_calls)
+                notes.append(f"Added {len(commentary_calls)} visual commentary caption(s)")
+
+    calls = enforce_audio_edit_safety(calls, project_state, prompt=prompt)
+    calls = enforce_speed_edit_safety(calls, project_state, prompt=prompt)
     return calls, ("; ".join(notes) if notes else None)
 
 
@@ -2328,8 +3279,6 @@ _INTRO_HOOK_PHRASES = (
     "what is gonna happen",
     "what will gonna happen",
     "gonna happen",
-    "text to speech",
-    "tts",
 )
 
 
@@ -2360,6 +3309,16 @@ def _normalize_intro_hook_caption_calls(
         raw_kind = str(args.get("kind") or args.get("caption_kind") or "").strip().lower()
         raw_start = _to_float(args.get("start"), 0.0)
         raw_end = _to_float(args.get("end"), raw_start + 3.2)
+
+        if raw_kind == "commentary":
+            args["kind"] = "commentary"
+            args.pop("caption_kind", None)
+            clamped_s = max(0.0, min(max(0.0, max_src_dur - 0.3), raw_start))
+            args["start"] = round(clamped_s, 2)
+            args["end"] = round(min(max_src_dur, max(clamped_s + 0.4, raw_end)), 2)
+            tc.arguments = args
+            continue
+
         c0_start_val = max(0.0, float(clip0.sourceStart)) if clip0 is not None else 0.0
         is_intro = raw_kind == "intro_hook" or (
             prompt_wants_intro_hook and (raw_start <= 1.5 or raw_start <= c0_start_val + 1.5)
@@ -2408,10 +3367,25 @@ def _resolve_voiceover_tool_calls(
     transcript: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[ToolCallSchema], List[SfxAsset], Optional[str]]:
     """
-    Converts any `generate_voiceover` tool call into real playable/exportable
-    `add_sfx_clip` + synced `add_caption` calls via TTS.ai, and also auto-synthesizes
-    spoken audio if the prompt requested TTS alongside an `intro_hook` caption.
+    Strict TTS Gate (Default OFF):
+    - When `parse_tts_intent(prompt)["enabled"]` is False, strips ALL `generate_voiceover`
+      and TTS `add_sfx_clip` calls so no voiceover is generated or attached.
+    - When enabled, materializes `generate_voiceover` at 0.0s (with clip-grounded text and
+      auto-selected voice if not given), or synthesizes one from the intro hook / transcript.
     """
+    tts_intent = parse_tts_intent(prompt)
+    if not tts_intent["enabled"]:
+        cleaned: List[ToolCallSchema] = []
+        for tc in tool_calls:
+            if tc.name == "generate_voiceover":
+                continue
+            if tc.name == "add_sfx_clip":
+                a = tc.arguments or {}
+                if is_tts_asset(str(a.get("name") or a.get("sfx_name") or ""), url=str(a.get("url") or "")):
+                    continue
+            cleaned.append(tc)
+        return cleaned, [], None
+
     resolved: List[ToolCallSchema] = []
     generated_assets: List[SfxAsset] = []
     notes: List[str] = []
@@ -2426,8 +3400,22 @@ def _resolve_voiceover_tool_calls(
         if tc.name != "generate_voiceover":
             resolved.append(tc)
             continue
+        vo_args = dict(tc.arguments or {})
+        raw_txt = " ".join(str(vo_args.get("text") or vo_args.get("script") or "").strip().split())
+        if tts_intent["explicit_text"]:
+            vo_args["text"] = tts_intent["explicit_text"]
+        elif not raw_txt or raw_txt.lower() in {"auto", "your choice", "enabled"}:
+            vo_args["text"] = _build_clip_grounded_hook_text(transcript, project_state)
+        raw_v = str(vo_args.get("voice") or "").strip()
+        if tts_intent["voice"]:
+            vo_args["voice"] = tts_intent["voice"]
+        elif not raw_v or raw_v.lower() in {"auto", "default", "your choice", "your choice of voice", "any"}:
+            vo_args["voice"] = pick_auto_tts_voice(prompt, transcript)
+        vo_args.setdefault("start", 0.0)
+        vo_args["prompt_hint"] = prompt
+
         vo_calls, asset, note = materialize_voiceover_tool_call(
-            tc.arguments or {},
+            vo_args,
             project_state,
             sfx_dir,
             existing_tool_calls=resolved + static_calls,
@@ -2439,9 +3427,7 @@ def _resolve_voiceover_tool_calls(
         if note:
             notes.append(note)
 
-    low_prompt = (prompt or "").lower()
-    wants_tts = any(k in low_prompt for k in _TTS_PROMPT_KEYWORDS)
-    if wants_tts and not generated_assets and sfx_dir is not None:
+    if not generated_assets and sfx_dir is not None:
         hook_cap = next(
             (
                 tc
@@ -2452,23 +3438,30 @@ def _resolve_voiceover_tool_calls(
             ),
             None,
         )
-        if hook_cap is not None:
-            vo_calls, asset, note = materialize_voiceover_tool_call(
-                {
-                    "text": str(hook_cap.arguments["text"]).strip(),
-                    "start": 0.0,
-                    "also_add_caption": False,
-                },
-                project_state,
-                sfx_dir,
-                existing_tool_calls=resolved,
-                effective_dur=total_tl,
-            )
-            resolved.extend(vo_calls)
-            if asset is not None:
-                generated_assets.append(asset)
-            if note:
-                notes.append(note)
+        hook_text = (
+            tts_intent["explicit_text"]
+            or (str(hook_cap.arguments["text"]).strip() if hook_cap is not None else "")
+            or _build_clip_grounded_hook_text(transcript, project_state)
+        )
+        chosen_voice = tts_intent["voice"] or pick_auto_tts_voice(prompt, transcript)
+        vo_calls, asset, note = materialize_voiceover_tool_call(
+            {
+                "text": hook_text,
+                "start": 0.0,
+                "voice": chosen_voice,
+                "also_add_caption": hook_cap is None,
+                "prompt_hint": prompt,
+            },
+            project_state,
+            sfx_dir,
+            existing_tool_calls=resolved,
+            effective_dur=total_tl,
+        )
+        resolved.extend(vo_calls)
+        if asset is not None:
+            generated_assets.append(asset)
+        if note:
+            notes.append(note)
 
     return resolved, generated_assets, ("; ".join(notes) if notes else None)
 
@@ -2612,12 +3605,13 @@ def _run_gemini_viral_pipeline(
                 arguments={"clips": clips_payload},
             )
         ]
-        if any(k in lowered_prompt for k in ("short", "vertical", "9:16", "tiktok", "reel")):
+        req_ratio = parse_requested_aspect_ratio(prompt)
+        if req_ratio is not None:
             tool_calls.append(
                 ToolCallSchema(
                     id=f"tc_{uuid.uuid4().hex[:8]}",
                     name="change_video_format",
-                    arguments={"aspect_ratio": "9:16"},
+                    arguments={"aspect_ratio": req_ratio},
                 )
             )
         auto_captions: Optional[List[CaptionItem]] = None
@@ -2633,12 +3627,27 @@ def _run_gemini_viral_pipeline(
                 auto_captions = _build_captions_for_isolated_or_range(
                     transcript, clips_payload, (snapped_s, snapped_e)
                 )
+        parsed_cap_style = _parse_caption_style_from_prompt(prompt, project_state.captionStyle)
         if "karaoke" in lowered_prompt:
+            style_payload: Dict[str, Any] = {
+                "preset": "karaoke",
+                "highlight_color": "#FACC15",
+                "is_bold": True,
+            }
+            style_payload.update(parsed_cap_style)
             tool_calls.append(
                 ToolCallSchema(
                     id=f"tc_{uuid.uuid4().hex[:8]}",
                     name="change_caption_style",
-                    arguments={"preset": "karaoke", "highlight_color": "#FACC15", "is_bold": True},
+                    arguments=style_payload,
+                )
+            )
+        elif parsed_cap_style:
+            tool_calls.append(
+                ToolCallSchema(
+                    id=f"tc_{uuid.uuid4().hex[:8]}",
+                    name="change_caption_style",
+                    arguments=parsed_cap_style,
                 )
             )
         return AiEditResponse(
@@ -3293,16 +4302,7 @@ def _run_groq_fast_editor(
         for c in project_state.tracks.captions
         if not c.isManuallyEdited
     ][:25]
-    sfx_catalog = [
-        {
-            "id": a.id,
-            "name": a.name,
-            "duration": a.duration,
-            "tags": a.tags,
-            "description": a.description,
-        }
-        for a in (sfx_assets or [])
-    ]
+    sfx_catalog = build_live_sfx_catalog(sfx_assets)
     selected_range = (
         project_state.workspaceState.selectedTimeRange.model_dump()
         if project_state.workspaceState.selectedTimeRange is not None
@@ -3328,9 +4328,10 @@ def _run_groq_fast_editor(
     visual_plan_block = (
         f"\n\nGEMINI VISUAL PLANNER REPORT (visual analysis already performed on the user's clip):\n"
         f"{json.dumps(visual_plan, indent=2)}\n"
-        "12. MANDATORY VISUAL PLAN EXECUTION: Gemini watched the actual clip and measured exact on-screen positions (`focus_x`, `focus_y`, `points`, `box`) and `TL` reaction/funny moments above. "
-        "Translate Gemini's `planned_steps` directly into tool calls (`add_zoom_effect`, `add_drawing`, `add_sfx_clip`, `set_clip_speed`, `set_video_crop`) preserving those exact coordinates and timestamps. "
-        "Always list what Gemini spotted (what they are doing / funny parts) concisely in your text explanation; if the user ONLY asked to describe/list what happens without asking to edit, return that chronological list with no unnecessary edits."
+        "12. MANDATORY VISUAL PLAN EXECUTION: Vision watched the actual clip and measured exact on-screen positions (`focus_x`, `focus_y`, `points`, `box`) and `TL` reaction/funny moments above. "
+        "Translate Vision's `planned_steps` directly into tool calls (`add_caption` with `kind=\"commentary\"` converted to SOURCE seconds, `add_zoom_effect`, `add_drawing`, `add_sfx_clip`, `set_clip_speed`, `set_video_crop`) preserving those exact coordinates and timestamps. "
+        "If Vision emitted zero commentary `add_caption` steps, NEVER invent placeholder commentary text. "
+        "Always list what Vision spotted (what they are doing / funny parts) concisely in your text explanation; if the user ONLY asked to describe/list what happens without asking to edit, return that chronological list with no unnecessary edits."
         if visual_plan is not None
         else ""
     )
@@ -3353,11 +4354,13 @@ def _run_groq_fast_editor(
             "7. 'Speed up this part' / 'slow down this part': if `Selected Time Range` is set, use `[selectedTimeRange.start, selectedTimeRange.end]`; "
             "otherwise use `[playheadPosition, playheadPosition + 4.0]` (or spoken phrase window) with `set_clip_speed` (default `1.5` speed up, `0.5` slow down).\n"
             "8. 'Zoom in when he says <phrase>': find the exact `TL` timestamp window where `<phrase>` is spoken in the transcript below and call `add_zoom_effect`.\n"
-            "9. 'Add a sound effect here' or 'Add sound effects that are applicable for the video': inspect EVERY sound's `id`, `name`, `tags`, and `description` in `Available Custom MP3 SFX Library`. For a targeted SFX request, call `add_sfx_clip` at `playheadPosition` (or the matched `TL` timestamp). For a whole-video / 'applicable sound effects' request, follow Gemini Visual Planner's `planned_steps` / `detected_moments` and emit multiple well-spaced `add_sfx_clip` calls (>= 2s apart) matched to each moment's mood using exact `asset_id` and `sfx_name`, varying sounds across different moments. To trim an existing timeline sound effect (skip leading audio or shorten duration), call `trim_sfx_clip(sfx_id?, sfx_name?, trim_start?, duration?)`. If the library is empty, politely tell the user to upload `.mp3` files in the SFX Library tab.\n"
+            "9. 'Add a sound effect here' or 'Add sound effects that are applicable for the video': inspect EVERY sound's `id`, `name`, `tags`, `use_case`, and `duration_sec` in `Available Custom MP3 SFX Library`. You may select ANY `id` from the live library (do NOT limit yourself to generic names). For a targeted SFX request, call `add_sfx_clip` at `playheadPosition` (or the matched `TL` timestamp). For a whole-video / 'applicable sound effects' request, follow the Visual Planner's `planned_steps` / `detected_moments` and emit multiple well-spaced `add_sfx_clip` calls (>= 1.8s apart) matched to each moment's mood using exact `asset_id` and `sfx_name`, varying sounds across different moments. To trim an existing timeline sound effect (skip leading audio or shorten duration), call `trim_sfx_clip(sfx_id?, sfx_name?, trim_start?, duration?)`. If the library is empty, politely tell the user to upload `.mp3` files in the SFX Library tab.\n"
             "10. 'Draw a line/arrow/circle pointing here': call `add_drawing` over `[playheadPosition, playheadPosition + 2.5]` using normalized `0.0..1.0` coordinates (e.g. arrow from `(0.24, 0.26)` to `(0.50, 0.48)`).\n"
             "11. CROP vs ZOOM RULE: When the user asks to CROP (e.g. 'crop to creator face', 'replace the zoom with crop', 'crop showing reaction but only for a while'), you MUST call `set_video_crop(x, y, w, h, start?, end?)` — NEVER call `add_zoom_effect` when the user asks for a crop! If the user says 'only for a while', 'at the funny part', or 'during the reaction', pass `start` and `end` (in Timeline Seconds `TL`) to `set_video_crop`. If the user also asks to remove or replace an existing zoom, call BOTH `delete_zoom_effect` (using the ID from `Active Zoom Effects`) AND `set_video_crop`.\n"
             "12. INTRO HOOK / TEASER CAPTION & TTS VOICEOVER RULE: If the user asks for an opening intro caption or teaser explaining what will happen in the clip (e.g. 'Look at what this person is gonna do to get GTA VI'), read the transcript and visual planner report to craft ONE punchy curiosity sentence (<= 14 words, natural for Text-to-Speech). If they want spoken audio / TTS / voiceover, call `generate_voiceover(text=..., start=0.0, also_add_caption=true)` (which generates the TTS.ai MP3 track AND adds the synced `intro_hook` caption!). Otherwise call `add_caption(start=clips[0].sourceStart, end=clips[0].sourceStart + 3.2, text=..., kind=\"intro_hook\")` (note `add_caption` uses SOURCE seconds, NOT 0.0 if the active clip starts later!).\n"
-            "13. VIDEO AUDIO MUTE / CUT / VOLUME RULE: When the user asks to mute, cut, delete, remove, silence, lower, duck, or boost ONLY the original video audio (NOT video footage and NOT SFX/TTS), call `edit_video_audio(start, end, muted, volume, label?)` using Timeline Seconds `TL` — NEVER call `remove_time_ranges` when they only want the audio removed/muted. To unmute/restore original audio, call `delete_audio_edit(audio_edit_id='all')` or target a specific ID from `Active Video Audio Edits`."
+            "13. VIDEO AUDIO MUTE / CUT / VOLUME RULE: When the user asks to mute, cut, delete, remove, silence, lower, duck, or boost ONLY the original video audio (NOT video footage and NOT SFX/TTS), call `edit_video_audio(start, end, muted, volume, label?)` using Timeline Seconds `TL` — NEVER call `remove_time_ranges` when they only want the audio removed/muted. To unmute/restore original audio, call `delete_audio_edit(audio_edit_id='all')` or target a specific ID from `Active Video Audio Edits`.\n"
+            "14. VISUAL ACTION / COMMENTARY CAPTIONS RULE: When the user asks to add captions/text describing what is happening on screen, reaction text, or commentary on visual actions, emit `add_caption(..., kind=\"commentary\")` in SOURCE seconds strictly from Vision's observed `planned_steps` / `detected_moments` (2-6 punchy words each). NEVER overwrite or delete existing spoken `speech` captions unless explicitly requested, and NEVER invent generic placeholder commentary text if Vision observed no actions.\n"
+            "15. 2-PANEL MULTI-SOURCE SPLIT-SCREEN RULE: For explicit 2-panel split layouts, call `set_split_screen(enabled=true, mode='vertical_stack'|'horizontal', top_ratio=0.5, top_panel={source_id, crop_enabled, crop, label, volume}, bottom_panel={...})`. Set `crop_enabled=false` for full uncropped panels, or `crop_enabled=true` with Vision's bounding box for cropped subjects/objects. For secondary videos, use their exact ID from `Attached Secondary Videos` and default `volume=0.0` unless user requests their audio. For follow-up requests updating only one panel (e.g. 'crop the bottom too', 'uncrop top', 'put second video on bottom'), ALWAYS call `update_split_panel(panel='top'|'bottom', ...)` so the other panel is preserved."
             f"{first_note}{campaign_block}{director_block}{visual_plan_block}\n\n"
             f"Current Project Context:\n"
             f"- Original Duration: {project_state.sourceVideo.originalDuration:.2f}s\n"
@@ -3365,6 +4368,8 @@ def _run_groq_fast_editor(
             f"- Selected Time Range (TL): {json.dumps(selected_range)}\n"
             f"- Selected Clip IDs: {project_state.workspaceState.selectedClipIds}\n"
             f"- Aspect Ratio: {project_state.workspaceState.targetAspectRatio}\n"
+            f"- Attached Secondary Videos: {json.dumps([{'id': sv.id, 'name': sv.name, 'duration': sv.duration} for sv in (project_state.secondaryVideos or [])])}\n"
+            f"- Current Split Screen: {project_state.workspaceState.splitScreen.model_dump_json() if project_state.workspaceState.splitScreen else 'None'}\n"
             f"- Current Video Crop: {project_state.workspaceState.crop.model_dump_json() if project_state.workspaceState.crop else 'None (full frame)'}\n"
             f"- Active Clips: {json.dumps([c.model_dump() for c in project_state.tracks.clips[:25]])}\n"
             f"- Active Video Audio Edits: {json.dumps([a.model_dump() for a in (project_state.tracks.audioEdits or [])[:20]])}\n"
@@ -3387,7 +4392,9 @@ def _run_groq_fast_editor(
         if visual_plan is not None and (
             visual_plan.get("planned_steps") or visual_plan.get("detected_moments")
         ):
-            direct_calls = convert_visual_plan_to_tool_calls(visual_plan, sfx_assets)
+            direct_calls = convert_visual_plan_to_tool_calls(
+                visual_plan, sfx_assets, project_state=project_state
+            )
             direct_calls = _enrich_sfx_tool_calls(direct_calls, sfx_assets or [])
             direct_calls, _ = _enforce_crop_and_zoom_intent(
                 prompt,
@@ -3582,7 +4589,9 @@ def _run_groq_fast_editor(
         if visual_plan is not None and (
             visual_plan.get("planned_steps") or visual_plan.get("detected_moments")
         ):
-            direct_calls = convert_visual_plan_to_tool_calls(visual_plan, sfx_assets)
+            direct_calls = convert_visual_plan_to_tool_calls(
+                visual_plan, sfx_assets, project_state=project_state
+            )
             direct_calls = _enrich_sfx_tool_calls(direct_calls, sfx_assets or [])
             direct_calls, _ = _enforce_crop_and_zoom_intent(
                 prompt,
@@ -3765,12 +4774,13 @@ def _deterministic_viral_fallback(
         )
     ]
 
-    if any(k in lowered for k in ("short", "vertical", "9:16", "tiktok", "reel")):
+    req_ratio = parse_requested_aspect_ratio(prompt)
+    if req_ratio is not None:
         tool_calls.append(
             ToolCallSchema(
                 id=f"tc_{uuid.uuid4().hex[:8]}",
                 name="change_video_format",
-                arguments={"aspect_ratio": "9:16"},
+                arguments={"aspect_ratio": req_ratio},
             )
         )
 
@@ -3790,12 +4800,27 @@ def _deterministic_viral_fallback(
                 transcript, clips_payload, (s_min, e_max)
             )
 
+        parsed_cap_style = _parse_caption_style_from_prompt(prompt, project_state.captionStyle)
         if "karaoke" in lowered:
+            style_payload = {
+                "preset": "karaoke",
+                "highlight_color": "#FACC15",
+                "is_bold": True,
+            }
+            style_payload.update(parsed_cap_style)
             tool_calls.append(
                 ToolCallSchema(
                     id=f"tc_{uuid.uuid4().hex[:8]}",
                     name="change_caption_style",
-                    arguments={"preset": "karaoke", "highlight_color": "#FACC15", "is_bold": True},
+                    arguments=style_payload,
+                )
+            )
+        elif parsed_cap_style:
+            tool_calls.append(
+                ToolCallSchema(
+                    id=f"tc_{uuid.uuid4().hex[:8]}",
+                    name="change_caption_style",
+                    arguments=parsed_cap_style,
                 )
             )
 
@@ -3895,37 +4920,16 @@ def _deterministic_edit_fallback(
         else:
             notes.append("No pause gaps > 0.7s were detected")
 
-    if (
-        "9:16" in lowered
-        or "vertical" in lowered
-        or _has_phrase_or_word(lowered, ("short", "shorts", "tiktok"))
-    ):
+    req_ratio = parse_requested_aspect_ratio(prompt)
+    if req_ratio is not None:
         tool_calls.append(
             ToolCallSchema(
                 id=f"tc_{uuid.uuid4().hex[:8]}",
                 name="change_video_format",
-                arguments={"aspect_ratio": "9:16"},
+                arguments={"aspect_ratio": req_ratio},
             )
         )
-        notes.append("Switched format to 9:16")
-    elif "1:1" in lowered or _has_phrase_or_word(lowered, ("square",)):
-        tool_calls.append(
-            ToolCallSchema(
-                id=f"tc_{uuid.uuid4().hex[:8]}",
-                name="change_video_format",
-                arguments={"aspect_ratio": "1:1"},
-            )
-        )
-        notes.append("Switched format to 1:1")
-    elif "16:9" in lowered or _has_phrase_or_word(lowered, ("landscape",)):
-        tool_calls.append(
-            ToolCallSchema(
-                id=f"tc_{uuid.uuid4().hex[:8]}",
-                name="change_video_format",
-                arguments={"aspect_ratio": "16:9"},
-            )
-        )
-        notes.append("Switched format to 16:9")
+        notes.append(f"Switched format to {req_ratio}")
 
     if "split" in lowered and project_state.tracks.clips:
         playhead = project_state.workspaceState.playheadPosition
@@ -3947,29 +4951,11 @@ def _deterministic_edit_fallback(
         )
         notes.append(f"Split clip at {split_ts:.2f}s")
 
-    style_args: Dict[str, Any] = {}
-    if "karaoke" in lowered:
-        style_args["preset"] = "karaoke"
-    elif "bold social" in lowered or "uppercase" in lowered:
-        style_args["preset"] = "bold_social"
-    elif "minimal" in lowered:
-        style_args["preset"] = "minimal"
-    elif "yellow" in lowered and "highlight" in lowered:
-        style_args["preset"] = "yellow_highlight"
-
-    if "yellow" in lowered or "gold" in lowered:
-        style_args["highlight_color"] = "#FACC15"
-        if "text" in lowered or "font" in lowered or "caption" in lowered:
-            style_args["text_color"] = "#FACC15"
-    if "bold" in lowered:
-        style_args["is_bold"] = True
-    has_cap_ctx = any(k in lowered for k in ("caption", "subtitle", "text", "put", "move", "position"))
-    if has_cap_ctx and _has_phrase_or_word(lowered, ("top",)):
-        style_args["position"] = "top"
-    elif has_cap_ctx and _has_phrase_or_word(lowered, ("middle", "center")):
-        style_args["position"] = "middle"
-    elif has_cap_ctx and _has_phrase_or_word(lowered, ("bottom",)):
-        style_args["position"] = "bottom"
+    style_args = _parse_caption_style_from_prompt(
+        prompt,
+        project_state.captionStyle,
+        is_drawing_context=_has_phrase_or_word(lowered, ("draw", "arrow", "circle", "box", "rect", "line")),
+    )
 
     if style_args:
         tool_calls.append(
@@ -4005,15 +4991,18 @@ def _deterministic_edit_fallback(
         else None
     )
     wants_speed = bool(
-        speed_match
-        or "speed up" in lowered
-        or "fast forward" in lowered
-        or "faster" in lowered
-        or "slow down" in lowered
-        or "slow motion" in lowered
-        or "slow-mo" in lowered
-        or "slowmo" in lowered
-        or "speed" in lowered
+        (
+            speed_match
+            or "speed up" in lowered
+            or "fast forward" in lowered
+            or "faster" in lowered
+            or "slow down" in lowered
+            or "slow motion" in lowered
+            or "slow-mo" in lowered
+            or "slowmo" in lowered
+            or "speed" in lowered
+        )
+        and not _is_conditional_speed_prompt(prompt)
     )
     if wants_speed:
         if speed_match:
@@ -4035,36 +5024,38 @@ def _deterministic_edit_fallback(
             notes.append(f"Set full timeline speed to {target_spd}x")
         elif project_state.workspaceState.selectedTimeRange is not None:
             rng = project_state.workspaceState.selectedTimeRange
-            tool_calls.append(
-                ToolCallSchema(
-                    id=f"tc_{uuid.uuid4().hex[:8]}",
-                    name="set_clip_speed",
-                    arguments={
-                        "start_time": round(rng.start, 2),
-                        "end_time": round(rng.end, 2),
-                        "speed": target_spd,
-                    },
+            if target_spd >= 0.98 or rng.start >= 1.5 or _requests_intro_slow_mo(prompt):
+                tool_calls.append(
+                    ToolCallSchema(
+                        id=f"tc_{uuid.uuid4().hex[:8]}",
+                        name="set_clip_speed",
+                        arguments={
+                            "start_time": round(rng.start, 2),
+                            "end_time": round(rng.end, 2),
+                            "speed": target_spd,
+                        },
+                    )
                 )
-            )
-            notes.append(f"Set {rng.start:.1f}s–{rng.end:.1f}s speed to {target_spd}x")
+                notes.append(f"Set {rng.start:.1f}s–{rng.end:.1f}s speed to {target_spd}x")
         elif phrase_win is not None:
             s_t = max(0.0, phrase_win[0] - 0.1)
             e_t = min(total_tl_dur, max(s_t + 2.0, phrase_win[1] + 0.4))
-            tool_calls.append(
-                ToolCallSchema(
-                    id=f"tc_{uuid.uuid4().hex[:8]}",
-                    name="set_clip_speed",
-                    arguments={
-                        "start_time": round(s_t, 2),
-                        "end_time": round(e_t, 2),
-                        "speed": target_spd,
-                    },
+            if target_spd >= 0.98 or s_t >= 1.5 or _requests_intro_slow_mo(prompt):
+                tool_calls.append(
+                    ToolCallSchema(
+                        id=f"tc_{uuid.uuid4().hex[:8]}",
+                        name="set_clip_speed",
+                        arguments={
+                            "start_time": round(s_t, 2),
+                            "end_time": round(e_t, 2),
+                            "speed": target_spd,
+                        },
+                    )
                 )
-            )
-            notes.append(f"Set {s_t:.1f}s–{e_t:.1f}s speed to {target_spd}x")
-        else:
+                notes.append(f"Set {s_t:.1f}s–{e_t:.1f}s speed to {target_spd}x")
+        elif target_spd >= 0.98 or playhead >= 1.5 or _requests_intro_slow_mo(prompt):
             s_t = min(max(0.0, total_tl_dur - 1.5), playhead)
-            e_t = min(total_tl_dur, max(s_t + 0.5, s_t + 4.0))
+            e_t = min(total_tl_dur, max(s_t + 0.5, s_t + (1.5 if target_spd < 0.98 else 4.0)))
             tool_calls.append(
                 ToolCallSchema(
                     id=f"tc_{uuid.uuid4().hex[:8]}",
@@ -4219,24 +5210,35 @@ def _deterministic_edit_fallback(
             )
 
     # Crop rules ("crop to top-left webcam", "crop center", "reset crop")
-    if "crop" in lowered or "uncrop" in lowered:
+    if ("crop" in lowered or "uncrop" in lowered) and not should_preserve_manual_framing(prompt, project_state):
+        eff_ar = parse_requested_aspect_ratio(prompt) or project_state.workspaceState.targetAspectRatio
+        out_w, out_h = resolve_canvas_dimensions(eff_ar)
+        eff_fit = "contain" if _prompt_requests_contain_fit(prompt) else "cover"
         if any(k in lowered for k in ("reset crop", "uncrop", "full frame", "remove crop", "clear crop")):
             c_rect = {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
             c_label = "Reset crop to full frame"
         elif any(k in lowered for k in ("top-left", "top left", "webcam", "facecam")):
-            c_rect = {"x": 0.0, "y": 0.0, "w": 0.4, "h": 0.45}
+            c_rect = {"x": 0.0, "y": 0.0, "w": 0.4, "h": 0.45, "fit_mode": eff_fit}
             c_label = "Cropped to top-left webcam region"
         elif any(k in lowered for k in ("top-right", "top right")):
-            c_rect = {"x": 0.6, "y": 0.0, "w": 0.4, "h": 0.45}
+            c_rect = {"x": 0.6, "y": 0.0, "w": 0.4, "h": 0.45, "fit_mode": eff_fit}
             c_label = "Cropped to top-right region"
         elif any(k in lowered for k in ("bottom-left", "bottom left")):
-            c_rect = {"x": 0.0, "y": 0.55, "w": 0.4, "h": 0.45}
+            c_rect = {"x": 0.0, "y": 0.55, "w": 0.4, "h": 0.45, "fit_mode": eff_fit}
             c_label = "Cropped to bottom-left region"
         elif any(k in lowered for k in ("bottom-right", "bottom right")):
-            c_rect = {"x": 0.6, "y": 0.55, "w": 0.4, "h": 0.45}
+            c_rect = {"x": 0.6, "y": 0.55, "w": 0.4, "h": 0.45, "fit_mode": eff_fit}
             c_label = "Cropped to bottom-right region"
         else:
-            c_rect = {"x": 0.2, "y": 0.05, "w": 0.6, "h": 0.9}
+            proj_center = project_subject_crop_to_panel(
+                {"x": 0.25, "y": 0.05, "w": 0.5, "h": 0.9},
+                project_state.sourceVideo.width,
+                project_state.sourceVideo.height,
+                out_w,
+                out_h,
+                padding=0.0,
+            )
+            c_rect = {**proj_center, "fit_mode": eff_fit}
             c_label = "Cropped to center focus region"
         tool_calls.append(
             ToolCallSchema(
@@ -4248,20 +5250,23 @@ def _deterministic_edit_fallback(
         notes.append(c_label)
 
     tts_assets: List[SfxAsset] = []
-    if any(k in lowered for k in _TTS_PROMPT_KEYWORDS):
-        quoted_line = re.search(r"[\"']([^\"']{4,140})[\"']", prompt)
-        if quoted_line:
-            spoken_line = quoted_line.group(1).strip()
-        elif transcript and (transcript.get("segments") or []):
-            seg0 = str(transcript["segments"][0].get("text") or "").strip()
-            spoken_line = seg0[:90] if seg0 else "Watch what happens next in this clip!"
-        else:
-            spoken_line = "Watch what happens next in this clip!"
+    tts_intent = parse_tts_intent(prompt)
+    if tts_intent["enabled"]:
+        spoken_line = (
+            tts_intent["explicit_text"]
+            or _build_clip_grounded_hook_text(transcript, project_state)
+        )
+        chosen_voice = tts_intent["voice"] or pick_auto_tts_voice(prompt, transcript)
         tool_calls.append(
             ToolCallSchema(
                 id=f"tc_{uuid.uuid4().hex[:8]}",
                 name="generate_voiceover",
-                arguments={"text": spoken_line, "start": 0.0, "also_add_caption": True},
+                arguments={
+                    "text": spoken_line,
+                    "start": 0.0,
+                    "voice": chosen_voice,
+                    "also_add_caption": True,
+                },
             )
         )
         tool_calls, tts_assets, tts_note = _resolve_voiceover_tool_calls(
@@ -4301,6 +5306,1675 @@ def _deterministic_edit_fallback(
         route_used="local-rule-fallback",
         generated_assets=tts_assets,
     )
+
+
+def parse_situational_rules(prompt: str) -> List[SituationalRule]:
+    """Extracts conditional IF/WHEN triggers from natural-language user instructions."""
+    if not prompt or not prompt.strip():
+        return []
+    rules: List[SituationalRule] = []
+    seen_conds: set[str] = set()
+    _seg = r"(?:[^.;\n]|(?<=\d)\.(?=\d))"
+    _seg_no_arrow = r"(?:[^.;\n→]|(?<=\d)\.(?=\d))"
+    _seg_no_comma = r"(?:[^,.;\n]|(?<=\d)\.(?=\d))"
+    patterns = [
+        re.compile(
+            rf"\b(?:if|when|whenever)\s+({_seg_no_arrow}{{3,140}}?)\s*(?:→|->)\s*({_seg}{{3,180}})",
+            flags=re.IGNORECASE,
+        ),
+        re.compile(
+            rf"\bif\s+({_seg_no_comma}{{3,90}}?)\s*(?:,\s*(?:then\s+)?|\bthen\s+)({_seg}{{3,120}})",
+            flags=re.IGNORECASE,
+        ),
+        re.compile(
+            rf"\bwhenever\s+({_seg_no_comma}{{3,90}}?)\s*(?:,\s*|\bthen\s+)({_seg}{{3,120}})",
+            flags=re.IGNORECASE,
+        ),
+        re.compile(
+            rf"\bwhen\s+((?:someone|he|she|they|speaker|creator|there\s+is|audio|it)\s+{_seg_no_comma}{{3,80}}?)\s*,\s*({_seg}{{3,120}})",
+            flags=re.IGNORECASE,
+        ),
+    ]
+    for pat in patterns:
+        for m in pat.finditer(prompt):
+            cond = re.sub(r"\s+", " ", m.group(1)).strip()
+            act = re.sub(r"\s+", " ", m.group(2)).strip()
+            key = cond.lower()
+            if cond and act and key not in seen_conds:
+                seen_conds.add(key)
+                rules.append(
+                    SituationalRule(
+                        condition=cond,
+                        action_description=act,
+                        evidence_source="none",
+                        applied=False,
+                    )
+                )
+    return rules
+
+
+def evaluate_situational_rules(
+    rules: List[SituationalRule],
+    project_state: ProjectState,
+    transcript: Optional[Dict[str, Any]] = None,
+    visual_plan: Optional[Dict[str, Any]] = None,
+) -> List[SituationalRule]:
+    """
+    Grounds each conditional rule against concrete clip evidence (word-level transcript,
+    audio peaks, or visual_plan detected_moments). Strictly skips (applied=False) any rule
+    whose trigger does not occur in the clip.
+    """
+    if not rules:
+        return []
+    stop_tokens = {
+        "the", "and", "for", "with", "that", "this", "there", "someone",
+        "they", "when", "then", "into", "onto", "from", "appears", "happens",
+        "shows", "says", "said", "does", "make", "makes", "strong", "briefly",
+        "abrupt", "unexpected", "sudden", "pause", "twist", "moment", "clip",
+        "video", "audio", "sound", "never", "entire", "whole", "rule", "occurs",
+        "only", "very", "really", "just", "about", "after", "before", "during",
+        "profanity", "swear", "swearing", "curse", "cursing", "cuss",
+        "scream", "yell", "shout", "loud", "noise", "peak", "spike",
+    }
+    clips = project_state.tracks.clips or []
+    total_dur = max(
+        0.5,
+        sum(float(c.duration) for c in clips)
+        if clips
+        else float(project_state.sourceVideo.originalDuration or 10.0),
+    )
+    words = (transcript or {}).get("words") or []
+    segments = (transcript or {}).get("segments") or []
+    moments = [
+        m for m in ((visual_plan or {}).get("detected_moments") or []) if isinstance(m, dict)
+    ]
+    subjects = [
+        s for s in ((visual_plan or {}).get("subjects") or []) if isinstance(s, dict)
+    ]
+    peaks = list(project_state.sourceVideo.audioPeaks or [])
+
+    evaluated: List[SituationalRule] = []
+    for rule in rules:
+        cond_low = rule.condition.lower()
+        act_low = rule.action_description.lower()
+        is_slow_rule = bool(
+            re.search(r"\b(?:slow[\s-]?mo(?:tion)?|slow\s+down)\b|\b0\.[2-9]\d*\s*x\b", act_low)
+        )
+        cond_tokens = [
+            t
+            for t in re.findall(r"[a-z0-9']+", cond_low)
+            if len(t) >= 3 and t not in stop_tokens
+        ]
+        matched_rule = SituationalRule(
+            condition=rule.condition,
+            action_description=rule.action_description,
+            evidence_source="none",
+            evidence=None,
+            evidence_start=None,
+            evidence_end=None,
+            applied=False,
+        )
+
+        # 0. Profanity rule requires actual spoken profanity in transcript
+        if re.search(r"\b(?:profanity|swear|swearing|curse|cursing|cuss)\b", cond_low):
+            prof_wins = _detect_profanity_windows(transcript, clips, total_dur)
+            if prof_wins:
+                matched_rule.evidence_source = "transcript"
+                matched_rule.evidence = f"Detected profanity '{prof_wins[0][2]}'"
+                matched_rule.evidence_start = prof_wins[0][0]
+                matched_rule.evidence_end = prof_wins[0][1]
+                matched_rule.applied = True
+            evaluated.append(matched_rule)
+            continue
+
+        # 0b. Conditional slow-mo requires concrete visual impact/fail/twist/reaction or distinct audio spike >= 1.5s
+        if is_slow_rule:
+            allow_intro = bool(
+                re.search(r"\b(?:start|beginning|intro|opening)\b", cond_low)
+                or re.search(r"\b(?:start|beginning|intro|opening)\b", act_low)
+            )
+            min_slow_t = 0.0 if allow_intro else 1.5
+            for mom in moments:
+                ms = float(mom.get("start", 0.0))
+                me = float(mom.get("end", ms + 1.2))
+                mtype = str(mom.get("moment_type") or "").lower()
+                if ms < min_slow_t or mtype == "hook":
+                    continue
+                hay = f"{mtype} {mom.get('description', '')} {mom.get('target_subject', '')}".lower()
+                dynamic_match = mtype in {"action", "reaction", "punchline", "funny"} or any(
+                    tok in hay for tok in cond_tokens
+                ) or any(
+                    k in hay for k in ("impact", "fail", "fall", "drop", "crash", "twist", "shock", "hit", "gasp", "stumble")
+                )
+                if dynamic_match:
+                    st = round(ms, 2)
+                    en = round(min(total_dur, max(st + 0.8, min(st + 1.5, me))), 2)
+                    if en - st >= 0.5:
+                        matched_rule.evidence_source = "vision"
+                        matched_rule.evidence = str(mom.get("description") or mtype or "impact moment")[:120]
+                        matched_rule.evidence_start = st
+                        matched_rule.evidence_end = en
+                        matched_rule.applied = True
+                        break
+            if not matched_rule.applied and peaks:
+                sorted_p = sorted(float(v) for v in peaks)
+                median_p = sorted_p[len(sorted_p) // 2]
+                start_idx = min(len(peaks) - 1, int((min_slow_t / max(0.5, total_dur)) * len(peaks)))
+                cand_indices = [i for i in range(start_idx, len(peaks))]
+                if cand_indices:
+                    max_idx = max(cand_indices, key=lambda i: float(peaks[i]))
+                    max_val = float(peaks[max_idx])
+                    peak_t = round((max_idx / max(1, len(peaks))) * total_dur, 2)
+                    if peak_t >= min_slow_t and max_val >= 0.78 and (max_val - median_p >= 0.25 or max_val >= max(0.01, median_p) * 1.45):
+                        matched_rule.evidence_source = "audio_peaks"
+                        matched_rule.evidence = f"Audio spike {max_val:.2f} at {peak_t:.2f}s"
+                        matched_rule.evidence_start = peak_t
+                        matched_rule.evidence_end = round(min(total_dur, peak_t + 1.2), 2)
+                        matched_rule.applied = True
+            evaluated.append(matched_rule)
+            continue
+
+        # 1. Check word-level transcript / segments
+        quoted_m = re.search(r"[\"']([^\"']{2,60})[\"']", rule.condition)
+        if quoted_m and transcript:
+            phrase_win = _find_phrase_timeline_window(quoted_m.group(1), transcript, clips)
+            if phrase_win is not None:
+                matched_rule.evidence_source = "transcript"
+                matched_rule.evidence = f"Spoken phrase '{quoted_m.group(1)}'"
+                matched_rule.evidence_start = phrase_win[0]
+                matched_rule.evidence_end = phrase_win[1]
+                matched_rule.applied = True
+                evaluated.append(matched_rule)
+                continue
+
+        if not matched_rule.applied and cond_tokens and words:
+            for w in words:
+                w_txt = re.sub(r"[^\w']+", "", str(w.get("word", "")).lower())
+                if w_txt in cond_tokens:
+                    ws = float(w.get("start", 0.0))
+                    we = float(w.get("end", ws + 0.4))
+                    tl_t = _source_time_to_timeline(ws, clips) if clips else ws
+                    if tl_t is not None or not clips:
+                        st = round(tl_t if tl_t is not None else ws, 2)
+                        matched_rule.evidence_source = "transcript"
+                        matched_rule.evidence = f"Transcript word '{w.get('word')}'"
+                        matched_rule.evidence_start = st
+                        matched_rule.evidence_end = round(st + max(0.3, we - ws), 2)
+                        matched_rule.applied = True
+                        break
+
+        if not matched_rule.applied and cond_tokens and segments:
+            for seg in segments:
+                seg_txt = str(seg.get("text") or "")
+                seg_low = seg_txt.lower()
+                if any(re.search(rf"\b{re.escape(tok)}\b", seg_low) for tok in cond_tokens):
+                    ss = float(seg.get("start", 0.0))
+                    se = float(seg.get("end", ss + 1.0))
+                    tl_s = _source_time_to_timeline(ss, clips) if clips else ss
+                    if tl_s is not None or not clips:
+                        st = round(tl_s if tl_s is not None else ss, 2)
+                        matched_rule.evidence_source = "transcript"
+                        matched_rule.evidence = seg_txt.strip()[:120]
+                        matched_rule.evidence_start = st
+                        matched_rule.evidence_end = round(min(total_dur, st + max(0.5, se - ss)), 2)
+                        matched_rule.applied = True
+                        break
+
+        # 2. Check Vision detected_moments & subjects
+        if not matched_rule.applied and cond_tokens and (moments or subjects):
+            for mom in moments:
+                hay = f"{mom.get('moment_type', '')} {mom.get('description', '')} {mom.get('target_subject', '')}".lower()
+                if any(tok in hay for tok in cond_tokens):
+                    matched_rule.evidence_source = "vision"
+                    matched_rule.evidence = str(mom.get("description") or mom.get("moment_type") or "vision moment")[:120]
+                    matched_rule.evidence_start = round(float(mom.get("start", 0.0)), 2)
+                    matched_rule.evidence_end = round(float(mom.get("end", 1.5)), 2)
+                    matched_rule.applied = True
+                    break
+            if not matched_rule.applied:
+                for sub in subjects:
+                    lbl = str(sub.get("label") or "").lower()
+                    if any(tok in lbl for tok in cond_tokens):
+                        matched_rule.evidence_source = "vision"
+                        matched_rule.evidence = f"Visible subject '{sub.get('label')}'"
+                        matched_rule.evidence_start = 0.0
+                        matched_rule.evidence_end = round(min(total_dur, 3.0), 2)
+                        matched_rule.applied = True
+                        break
+
+        # 3. Check audioPeaks for loud/scream/peak conditions
+        audio_trigger_words = ("loud", "scream", "yell", "shout", "peak", "spike", "cheer", "noise", "bang")
+        if not matched_rule.applied and peaks and any(w in cond_low for w in audio_trigger_words):
+            max_idx = max(range(len(peaks)), key=lambda i: float(peaks[i]))
+            max_val = float(peaks[max_idx])
+            if max_val >= 0.72:
+                peak_t = round((max_idx / max(1, len(peaks))) * total_dur, 2)
+                matched_rule.evidence_source = "audio_peaks"
+                matched_rule.evidence = f"Audio peak {max_val:.2f} at {peak_t:.2f}s"
+                matched_rule.evidence_start = peak_t
+                matched_rule.evidence_end = round(min(total_dur, peak_t + 1.5), 2)
+                matched_rule.applied = True
+
+        evaluated.append(matched_rule)
+    return evaluated
+
+
+def _is_conditional_split_screen_prompt(prompt: str) -> bool:
+    """True when split-screen wording is conditional (e.g. 'if both webcam and gameplay are visible... otherwise crop')."""
+    lowered = (prompt or "").lower()
+    has_split_kw = any(
+        k in lowered for k in ("split screen", "split-screen", "stacked", "speaker on top")
+    )
+    if not has_split_kw:
+        return False
+    return bool(
+        re.search(
+            r"\b(?:if\s+both|if\s+(?:a\s+)?webcam|when\s+both|if\s+[^.;\n]{0,60}?\bvisible\b|are\s+visible|otherwise\s+crop)\b",
+            lowered,
+        )
+    )
+
+
+def _resolve_secondary_source_id(clause: str, project_state: ProjectState) -> Optional[str]:
+    """Resolves references to an attached secondary video inside a prompt clause."""
+    sec_videos = list(project_state.secondaryVideos or [])
+    if not sec_videos:
+        return None
+    low = (clause or "").lower()
+    for sv in sec_videos:
+        sv_name = (sv.name or "").strip().lower()
+        if sv.id.lower() in low or (sv_name and len(sv_name) >= 2 and sv_name in low):
+            return sv.id
+    if any(
+        k in low
+        for k in (
+            "second video",
+            "2nd video",
+            "secondary video",
+            "other video",
+            "second clip",
+            "2nd clip",
+            "another video",
+            "b-roll",
+            "b roll",
+        )
+    ):
+        return sec_videos[0].id
+    return None
+
+
+def _extract_panel_crop_target_query(clause: str) -> str:
+    """Extracts a dynamic target description from a panel clause without hardcoding object names."""
+    no_flags = re.sub(r"\bcrop\s*=\s*(?:on|off|true|false)\b", " ", clause or "", flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"\b(?:put|place|keep|leave|show|make|set|combine|crop|zoom|on\s+the\s+top|on\s+top|"
+        r"on\s+the\s+bottom|on\s+bottom|top\s+panel|bottom\s+panel|top\s+half|bottom\s+half|"
+        r"for\s+the\s+top|for\s+the\s+bottom|the\s+top|the\s+bottom|half|panel|both|too|also|"
+        r"with|and|into|onto|to|of|the|a|an|in|on|at|"
+        r"second\s+video|2nd\s+video|secondary\s+video|other\s+video|main\s+video|original\s+video|"
+        r"cropped|uncropped|full)\b",
+        " ",
+        no_flags,
+        flags=re.IGNORECASE,
+    )
+    cleaned = " ".join(cleaned.split()).strip(" ,.;:-=*")
+    return cleaned if len(cleaned) >= 2 else "primary subject"
+
+
+def parse_split_screen_intent(
+    prompt: str,
+    project_state: ProjectState,
+) -> Dict[str, Any]:
+    """
+    Dynamically parses 2-panel multi-source split-screen intent from a user prompt:
+    - Single-shot dual-panel cropping (top cropped, bottom cropped, or both cropped)
+    - Same-video 1 cropped + 1 full original video
+    - Two-video combine (primary + secondary video, cropped or uncropped)
+    - Follow-up single-panel patch when split-screen is already active ('crop the bottom too')
+    - Swap top and bottom panels
+    """
+    low = (prompt or "").lower().strip()
+    existing_split = project_state.workspaceState.splitScreen
+    split_active = bool(existing_split is not None and existing_split.enabled)
+    sec_videos = list(project_state.secondaryVideos or [])
+
+    if should_preserve_manual_framing(prompt, project_state):
+        return {"is_split_request": False, "is_followup_panel_update": False, "needs_vision": False}
+
+    if _is_conditional_split_screen_prompt(prompt):
+        return {"is_split_request": False, "is_followup_panel_update": False, "needs_vision": True}
+
+    wants_disable = bool(
+        re.search(
+            r"\b(?:disable|turn\s+off|remove|exit|close|stop|no)\s+(?:the\s+)?(?:split[\s-]?screen|2[\s-]?panel)\b",
+            low,
+        )
+    )
+    if wants_disable:
+        return {
+            "is_split_request": True,
+            "disable": True,
+            "is_followup_panel_update": False,
+            "needs_vision": False,
+        }
+
+    wants_swap = bool(
+        re.search(r"\bswap\b.*\b(?:top|bottom|panels?)\b|\bflip\s+(?:top\s+and\s+bottom|panels?)\b", low)
+    )
+    if wants_swap and split_active:
+        return {
+            "is_split_request": True,
+            "swap": True,
+            "is_followup_panel_update": False,
+            "needs_vision": False,
+        }
+
+    mentions_top = bool(re.search(r"\b(?:top|upper)\b", low))
+    mentions_bottom = bool(re.search(r"\b(?:bottom|lower)\b", low))
+    mentions_both_crop = bool(
+        re.search(r"\bcrop\s+both\b|\bboth\s+(?:panels?\s+)?crop|\bcombine\s+and\s+crop\s+both\b", low)
+    )
+    mentions_split_kw = bool(
+        re.search(
+            r"\bsplit[\s-]?screen\b|\b2[\s-]?panel\b|\btwo[\s-]?panel\b|\bside[\s-]?by[\s-]?side\b|"
+            r"\bstack(?:ed)?\b|\bcombine\b",
+            low,
+        )
+    )
+    mentions_secondary = _resolve_secondary_source_id(low, project_state) is not None
+    mentions_top_and_bottom = mentions_top and mentions_bottom
+
+    # Follow-up single-panel patch when split-screen is already active
+    if (
+        split_active
+        and (mentions_top ^ mentions_bottom)
+        and not mentions_split_kw
+        and not mentions_both_crop
+    ):
+        target_key = "top" if mentions_top else "bottom"
+        wants_uncrop = bool(re.search(r"\b(?:uncrop|full\s+(?:frame|video|original)|no\s+crop|reset\s+crop)\b", low))
+        wants_crop = bool("crop" in low or re.search(r"\b(?:onto|focus\s+on|zoom\s+into|show)\b", low)) and not wants_uncrop
+        sec_id = _resolve_secondary_source_id(low, project_state)
+        wants_primary = bool(re.search(r"\b(?:original|main|primary)\s+video\b", low))
+        source_id = sec_id or ("primary" if wants_primary else None)
+        wants_audio = bool(re.search(r"\b(?:with\s+audio|keep\s+audio|unmute|enable\s+audio|sound\s+on)\b", low))
+        wants_mute = bool(re.search(r"\b(?:mute|silent|no\s+audio|no\s+sound)\b", low))
+        query = _extract_panel_crop_target_query(low) if wants_crop else ""
+        return {
+            "is_split_request": True,
+            "is_followup_panel_update": True,
+            "target_panel": target_key,
+            "needs_vision": wants_crop,
+            target_key: {
+                "mentioned": True,
+                "source_id": source_id,
+                "crop_enabled": False if wants_uncrop else (True if wants_crop else None),
+                "query": query,
+                "volume": 1.0 if wants_audio else (0.0 if wants_mute else None),
+            },
+        }
+
+    is_explicit_split = bool(
+        mentions_top_and_bottom
+        or mentions_both_crop
+        or mentions_split_kw
+        or (mentions_secondary and (mentions_top or mentions_bottom))
+    )
+    if not is_explicit_split:
+        return {"is_split_request": False, "is_followup_panel_update": False, "needs_vision": False}
+
+    mode = "horizontal" if any(k in low for k in ("side by side", "side-by-side", "left and right")) else "vertical_stack"
+
+    # Build panel clauses safely across structured multi-line prompts AND inline comma/and prompts
+    sections = parse_structured_prompt(prompt)
+    framing_source = sections.get("aspect_ratio_framing") or prompt
+    clauses: List[str] = []
+    for raw_line in framing_source.splitlines():
+        ln = raw_line.strip()
+        if not ln:
+            continue
+        has_top = bool(re.search(r"\b(?:top|upper|left)\b", ln, re.IGNORECASE))
+        has_bot = bool(re.search(r"\b(?:bottom|lower|right)\b", ln, re.IGNORECASE))
+        if has_top ^ has_bot:
+            # Keep the entire line (e.g. "* Top Half: webcam/speaker ... crop=ON") intact
+            clauses.append(ln)
+        else:
+            clauses.extend(
+                c.strip()
+                for c in re.split(r"(?:\band\b|,|;|\bthen\b)", ln, flags=re.IGNORECASE)
+                if c.strip()
+            )
+    top_clauses = [c for c in clauses if re.search(r"\b(?:top|upper|left)\b", c, re.IGNORECASE)]
+    bot_clauses = [c for c in clauses if re.search(r"\b(?:bottom|lower|right)\b", c, re.IGNORECASE)]
+    top_text = " ".join(top_clauses) if top_clauses else ""
+    bot_text = " ".join(bot_clauses) if bot_clauses else ""
+
+    def _analyze_panel_clause(clause_txt: str, panel_key: str) -> Dict[str, Any]:
+        clow = clause_txt.lower()
+        sec_id = _resolve_secondary_source_id(clow, project_state)
+        if sec_id is None and not clow and panel_key == "top" and sec_videos and mentions_secondary and not top_clauses and not bot_clauses:
+            sec_id = sec_videos[0].id
+        source_id = sec_id or "primary"
+
+        explicit_crop_off = bool(re.search(r"\bcrop\s*=\s*(?:off|false)\b|\bno\s+crop\b", clow))
+        explicit_crop_on = bool(re.search(r"\bcrop\s*=\s*(?:on|true)\b", clow))
+        explicit_full = explicit_crop_off or bool(
+            re.search(r"\b(?:full\s+(?:original\s+)?video|uncropped|full\s+frame|entire\s+video|whole\s+video|original\s+video)\b", clow)
+        )
+        explicit_crop = explicit_crop_on or bool(
+            re.search(r"\b(?:crop|cropped|focus(?:ed)?\s+on|tight\s+on|reaction|close[\s-]?up)\b", clow)
+        )
+        if mentions_both_crop and not explicit_full:
+            explicit_crop = True
+        # When user names a specific subject on a panel without saying "full/uncropped"
+        # e.g. "Put the man's reaction on top and the full original video on the bottom"
+        query = _extract_panel_crop_target_query(clause_txt) if clause_txt else "primary subject"
+        has_named_subject = bool(
+            clause_txt
+            and not explicit_full
+            and query != "primary subject"
+            and source_id == "primary"
+        )
+        crop_enabled = bool((explicit_crop or has_named_subject) and not explicit_full)
+        wants_audio = bool(re.search(r"\b(?:with\s+audio|keep\s+audio|unmute|enable\s+audio)\b", clow))
+        volume = 1.0 if (source_id == "primary" or wants_audio) else 0.0
+        return {
+            "mentioned": bool(clause_txt),
+            "source_id": source_id,
+            "crop_enabled": crop_enabled,
+            "query": query if crop_enabled else "",
+            "volume": volume,
+        }
+
+    top_info = _analyze_panel_clause(top_text, "top")
+    bot_info = _analyze_panel_clause(bot_text, "bottom")
+
+    # If user said "combine" (or referenced a secondary video) without specifying top/bottom explicitly
+    if (mentions_secondary or "combine" in low) and not top_clauses and not bot_clauses and sec_videos:
+        top_info["source_id"] = sec_videos[0].id
+        top_info["volume"] = 1.0 if re.search(r"\b(?:with\s+audio|keep\s+audio)\b", low) else 0.0
+        bot_info["source_id"] = "primary"
+        bot_info["volume"] = 1.0
+        if mentions_both_crop:
+            top_info["crop_enabled"] = True
+            top_info["query"] = "primary subject"
+            bot_info["crop_enabled"] = True
+            bot_info["query"] = "primary subject"
+
+    # Extract split ratio if user mentioned e.g. 40/60 or 30%
+    top_ratio = 0.5
+    ratio_m = re.search(r"\b(\d{2})\s*/\s*(\d{2})\b", low)
+    if ratio_m:
+        r1 = int(ratio_m.group(1))
+        if 25 <= r1 <= 75:
+            top_ratio = round(r1 / 100.0, 2)
+
+    return {
+        "is_split_request": True,
+        "is_followup_panel_update": False,
+        "mode": mode,
+        "top_ratio": top_ratio,
+        "top": top_info,
+        "bottom": bot_info,
+        "needs_vision": bool(top_info["crop_enabled"] or bot_info["crop_enabled"]),
+    }
+
+
+def _resolve_panel_crop_box(
+    visual_plan: Optional[Dict[str, Any]],
+    query: str,
+    panel_key: str,
+    exclude_box: Optional[VideoCropRect] = None,
+) -> Optional[VideoCropRect]:
+    """Dynamically resolves a panel's crop box from Vision AI output without hardcoded object names."""
+    if not visual_plan:
+        return None
+
+    q_tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", (query or "").lower())
+        if len(tok) >= 2 and tok not in {"the", "and", "with", "onto", "panel", "crop", "video", "reaction"}
+    }
+    synonym_map = {
+        "man": {"man", "person", "speaker", "guy", "face", "host", "creator", "male", "reaction"},
+        "woman": {"woman", "person", "speaker", "girl", "face", "host", "creator", "female", "reaction"},
+        "person": {"person", "man", "woman", "speaker", "face", "creator", "host", "subject"},
+        "speaker": {"speaker", "person", "man", "woman", "face", "creator", "host", "webcam"},
+    }
+    expanded_tokens = set(q_tokens)
+    for tok in q_tokens:
+        expanded_tokens.update(synonym_map.get(tok, set()))
+    if "reaction" in (query or "").lower():
+        expanded_tokens.update({"face", "person", "man", "woman", "speaker", "reaction", "webcam"})
+
+    subjects = [
+        s
+        for s in (visual_plan.get("subjects") or [])
+        if isinstance(s, dict) and normalize_vision_box(s.get("box") if s.get("box") is not None else s.get("box_2d")) is not None
+    ]
+
+    panel_crops = visual_plan.get("panel_crops")
+    if isinstance(panel_crops, dict):
+        pc = panel_crops.get(panel_key)
+        norm_pc = normalize_vision_box(pc.get("box") if isinstance(pc, dict) and pc.get("box") is not None else pc) if isinstance(pc, dict) else None
+        if norm_pc is not None:
+            cand = VideoCropRect(
+                x=norm_pc["x"],
+                y=norm_pc["y"],
+                w=norm_pc["w"],
+                h=norm_pc["h"],
+                fitMode="cover",
+            )
+            pc_label = str(pc.get("label") or "").lower()
+            pc_tokens = set(re.findall(r"[a-z0-9]+", pc_label))
+            pc_overlap = len(expanded_tokens & pc_tokens) if expanded_tokens else 1
+            pc_area = norm_pc["w"] * norm_pc["h"]
+            pc_is_loose = norm_pc["w"] >= 0.78 or pc_area >= 0.55
+            better_subject_exists = False
+            if subjects and ((expanded_tokens and pc_label and pc_overlap == 0) or pc_is_loose):
+                for sub in subjects:
+                    sub_box = normalize_vision_box(sub.get("box") if sub.get("box") is not None else sub.get("box_2d"))
+                    sub_tokens = set(re.findall(r"[a-z0-9]+", str(sub.get("label") or "").lower()))
+                    sub_matches = (not expanded_tokens) or len(expanded_tokens & sub_tokens) > 0
+                    if sub_box is not None and sub_matches:
+                        if pc_is_loose and (sub_box["w"] >= 0.60 or sub_box["w"] * sub_box["h"] >= 0.35):
+                            continue
+                        better_subject_exists = True
+                        break
+            if not better_subject_exists and (exclude_box is None or compute_crop_iou(cand, exclude_box) <= 0.78):
+                return cand
+
+    for step in visual_plan.get("planned_steps") or []:
+        if isinstance(step, dict) and step.get("action") == "set_split_screen":
+            sp = step.get("params") or {}
+            raw_sc = sp.get(f"{panel_key}_crop") or sp.get(f"{panel_key}Crop")
+            norm_sc = normalize_vision_box(raw_sc)
+            if norm_sc is not None:
+                cand_s = VideoCropRect(
+                    x=norm_sc["x"],
+                    y=norm_sc["y"],
+                    w=norm_sc["w"],
+                    h=norm_sc["h"],
+                    fitMode="cover",
+                )
+                if exclude_box is None or compute_crop_iou(cand_s, exclude_box) <= 0.78:
+                    return cand_s
+
+    if not subjects:
+        return None
+
+    best_sub = None
+    best_score = -1.0
+    for idx, sub in enumerate(subjects):
+        norm_b = normalize_vision_box(sub.get("box") if sub.get("box") is not None else sub.get("box_2d"))
+        if norm_b is None:
+            continue
+        cand_rect = VideoCropRect(
+            x=norm_b["x"],
+            y=norm_b["y"],
+            w=norm_b["w"],
+            h=norm_b["h"],
+            fitMode="cover",
+        )
+        if exclude_box is not None and compute_crop_iou(cand_rect, exclude_box) > 0.75:
+            continue
+        label_tokens = set(re.findall(r"[a-z0-9]+", str(sub.get("label") or "").lower()))
+        overlap = len(expanded_tokens & label_tokens)
+        score = float(overlap) * 10.0 - idx * 0.01
+        if score > best_score:
+            best_score = score
+            best_sub = cand_rect
+
+    if best_sub is not None:
+        return best_sub
+    if exclude_box is None:
+        norm_b0 = normalize_vision_box(subjects[0].get("box") if subjects[0].get("box") is not None else subjects[0].get("box_2d"))
+        if norm_b0 is not None:
+            return VideoCropRect(
+                x=norm_b0["x"],
+                y=norm_b0["y"],
+                w=norm_b0["w"],
+                h=norm_b0["h"],
+                fitMode="cover",
+            )
+    return None
+
+
+def _build_single_subject_cover_crop(
+    visual_plan: Optional[Dict[str, Any]],
+    project_state: Optional[ProjectState] = None,
+    target_aspect_ratio: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Builds a clean single-subject cover crop centered on the primary subject and matched to target aspect."""
+    eff_ar = target_aspect_ratio or (
+        project_state.workspaceState.targetAspectRatio if project_state is not None else "9:16"
+    )
+    out_w, out_h = resolve_canvas_dimensions(eff_ar)
+    src_w = project_state.sourceVideo.width if project_state is not None else 1920
+    src_h = project_state.sourceVideo.height if project_state is not None else 1080
+    subjects = [
+        s
+        for s in ((visual_plan or {}).get("subjects") or [])
+        if isinstance(s, dict) and isinstance(s.get("box"), dict)
+    ]
+    if subjects:
+        primary = next(
+            (
+                s
+                for s in subjects
+                if any(
+                    k in str(s.get("label") or "").lower()
+                    for k in ("speaker", "person", "subject", "creator", "face", "driver", "host")
+                )
+            ),
+            subjects[0],
+        )
+        box = primary["box"]
+        bx = max(0.0, min(0.9, _to_float(box.get("x"), 0.0)))
+        by = max(0.0, min(0.9, _to_float(box.get("y"), 0.0)))
+        bw = max(0.15, min(1.0 - bx, _to_float(box.get("w"), 1.0)))
+        bh = max(0.20, min(1.0 - by, _to_float(box.get("h"), 1.0)))
+        proj = project_subject_crop_to_panel(
+            {"x": bx, "y": by, "w": bw, "h": bh},
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            padding=0.06,
+        )
+        return {**proj, "fit_mode": "cover"}
+    proj_default = project_subject_crop_to_panel(
+        {"x": 0.25, "y": 0.05, "w": 0.5, "h": 0.9},
+        src_w,
+        src_h,
+        out_w,
+        out_h,
+        padding=0.0,
+    )
+    return {**proj_default, "fit_mode": "cover"}
+
+
+def detect_auto_split_screen(
+    visual_plan: Optional[Dict[str, Any]],
+    project_state: ProjectState,
+    layout_mode: str = "auto",
+    target_aspect_ratio: Optional[str] = None,
+) -> Optional[SplitScreenLayout]:
+    """
+    Auto-detects a vertical split-screen layout when both a speaker/webcam subject
+    and a separate main action/gameplay subject are visible with distinct, non-overlapping source boxes.
+    """
+    if layout_mode == "single_crop":
+        return None
+
+    ws = project_state.workspaceState
+    effective_ratio = target_aspect_ratio or ws.targetAspectRatio
+    if (
+        ws.splitScreen is not None
+        and ws.splitScreen.enabled
+        and not is_overlapping_split_layout(ws.splitScreen, strict=(layout_mode == "auto"), max_iou=0.35 if layout_mode == "auto" else 0.80)
+    ):
+        return ws.splitScreen
+
+    if visual_plan:
+        for step in visual_plan.get("planned_steps") or []:
+            if isinstance(step, dict) and step.get("action") == "set_split_screen":
+                p = step.get("params") or {}
+                if p.get("enabled", True):
+                    tc = p.get("top_crop") or p.get("topCrop") or {"x": 0.0, "y": 0.0, "w": 1.0, "h": 0.5, "fit_mode": "cover"}
+                    bc = p.get("bottom_crop") or p.get("bottomCrop") or {"x": 0.0, "y": 0.5, "w": 1.0, "h": 0.5, "fit_mode": "cover"}
+                    top_crop = VideoCropRect(
+                        x=float(tc.get("x", 0.0)),
+                        y=float(tc.get("y", 0.0)),
+                        w=float(tc.get("w", 1.0)),
+                        h=float(tc.get("h", 0.5)),
+                        fitMode="contain" if tc.get("fit_mode") == "contain" else "cover",
+                    )
+                    bottom_crop = VideoCropRect(
+                        x=float(bc.get("x", 0.0)),
+                        y=float(bc.get("y", 0.5)),
+                        w=float(bc.get("w", 1.0)),
+                        h=float(bc.get("h", 0.5)),
+                        fitMode="contain" if bc.get("fit_mode") == "contain" else "cover",
+                    )
+                    if is_overlapping_split_layout(p, strict=True, max_iou=0.35):
+                        continue
+                    tp_raw = p.get("top_panel") or p.get("topPanel")
+                    bp_raw = p.get("bottom_panel") or p.get("bottomPanel")
+                    top_panel = (
+                        SplitScreenPanel(
+                            sourceId=str(tp_raw.get("source_id") or tp_raw.get("sourceId") or "primary"),
+                            cropEnabled=bool(tp_raw.get("crop_enabled") if "crop_enabled" in tp_raw else tp_raw.get("cropEnabled", True)),
+                            crop=top_crop,
+                            label=tp_raw.get("label"),
+                            volume=float(tp_raw.get("volume", 1.0)),
+                        )
+                        if isinstance(tp_raw, dict)
+                        else None
+                    )
+                    bot_panel = (
+                        SplitScreenPanel(
+                            sourceId=str(bp_raw.get("source_id") or bp_raw.get("sourceId") or "primary"),
+                            cropEnabled=bool(bp_raw.get("crop_enabled") if "crop_enabled" in bp_raw else bp_raw.get("cropEnabled", True)),
+                            crop=bottom_crop,
+                            label=bp_raw.get("label"),
+                            volume=float(bp_raw.get("volume", 1.0)),
+                        )
+                        if isinstance(bp_raw, dict)
+                        else None
+                    )
+                    return SplitScreenLayout(
+                        enabled=True,
+                        mode=p.get("mode") if p.get("mode") in {"vertical_stack", "vertical", "horizontal"} else "vertical_stack",
+                        topRatio=float(p.get("top_ratio") or p.get("topRatio") or 0.45),
+                        topCrop=top_crop,
+                        bottomCrop=bottom_crop,
+                        topPanel=top_panel,
+                        bottomPanel=bot_panel,
+                        start=p.get("start"),
+                        end=p.get("end"),
+                    )
+
+    if layout_mode == "auto" and effective_ratio != "9:16":
+        return None
+
+    subjects = [
+        s for s in ((visual_plan or {}).get("subjects") or [])
+        if isinstance(s, dict) and isinstance(s.get("box"), dict)
+    ]
+    speaker_sub = next(
+        (
+            s for s in subjects
+            if any(
+                k in str(s.get("label") or "").lower()
+                for k in ("speaker", "webcam", "facecam", "face cam", "streamer", "creator", "face", "cam")
+            )
+        ),
+        None,
+    )
+    single_cam_stop_labels = (
+        "main subject",
+        "main speaker",
+        "main person",
+        "speaker",
+        "person",
+        "driver",
+        "passenger",
+        "selfie",
+        "host",
+        "car",
+        "interior",
+    )
+    action_sub = next(
+        (
+            s for s in subjects
+            if s is not speaker_sub
+            and not any(bad in str(s.get("label") or "").lower() for bad in single_cam_stop_labels)
+            and any(
+                k in str(s.get("label") or "").lower()
+                for k in ("game", "gameplay", "action", "screen", "character", "board", "slide", "presentation", "browser", "desktop")
+            )
+        ),
+        None,
+    )
+    if speaker_sub and action_sub:
+        sb = speaker_sub["box"]
+        ab = action_sub["box"]
+        out_w, out_h = resolve_canvas_dimensions(effective_ratio)
+        top_ratio_auto = 0.45
+        top_h_auto = max(2, (int(round(out_h * top_ratio_auto)) // 2) * 2)
+        bot_h_auto = max(2, out_h - top_h_auto)
+        src_w = project_state.sourceVideo.width
+        src_h = project_state.sourceVideo.height
+        raw_top = {
+            "x": float(sb.get("x", 0.0)),
+            "y": float(sb.get("y", 0.0)),
+            "w": float(sb.get("w", 0.45)),
+            "h": float(sb.get("h", 0.45)),
+        }
+        raw_bot = {
+            "x": float(ab.get("x", 0.0)),
+            "y": float(ab.get("y", 0.2)),
+            "w": float(ab.get("w", 1.0)),
+            "h": float(ab.get("h", 0.8)),
+        }
+        proj_top = project_subject_crop_to_panel(raw_top, src_w, src_h, out_w, top_h_auto, padding=0.0)
+        proj_bot = project_subject_crop_to_panel(raw_bot, src_w, src_h, out_w, bot_h_auto, padding=0.0)
+        top_crop = VideoCropRect(
+            x=proj_top["x"],
+            y=proj_top["y"],
+            w=proj_top["w"],
+            h=proj_top["h"],
+            fitMode="cover",
+        )
+        bottom_crop = VideoCropRect(
+            x=proj_bot["x"],
+            y=proj_bot["y"],
+            w=proj_bot["w"],
+            h=proj_bot["h"],
+            fitMode="cover",
+        )
+        if is_overlapping_split_crops(top_crop, bottom_crop, max_iou=0.35):
+            return None
+        return SplitScreenLayout(
+            enabled=True,
+            mode="vertical_stack",
+            topRatio=top_ratio_auto,
+            topCrop=top_crop,
+            bottomCrop=bottom_crop,
+        )
+    return None
+
+
+def enforce_visual_polish_restraint(
+    tool_calls: List[ToolCallSchema],
+    project_state: ProjectState,
+    min_sfx_gap: float = 1.8,
+) -> List[ToolCallSchema]:
+    """
+    Enforces restraint on generated edits:
+    - SFX cooldown spacing >= 1.8s (via enforce_sfx_cooldown)
+    - Non-overlapping timed crops (set_video_crop with start/end and set_timed_crops)
+    - Max 1 active drawing per time window
+    - Safe-zone caption bounds (pos_x 0.08..0.92, pos_y 0.06..0.94, font_size 12..72, max_words_per_line 2..8)
+    """
+    if not tool_calls:
+        return []
+
+    # 1. SFX cooldown enforcement
+    sfx_calls = [tc for tc in tool_calls if tc.name == "add_sfx_clip"]
+    allowed_sfx_ids: Optional[set[str]] = None
+    if len(sfx_calls) > 1:
+        sfx_items = [
+            {
+                "_tc_id": tc.id,
+                "start": _to_float((tc.arguments or {}).get("start"), 0.0),
+            }
+            for tc in sfx_calls
+        ]
+        kept_sfx = enforce_sfx_cooldown(sfx_items, min_gap_sec=min_sfx_gap)
+        allowed_sfx_ids = {str(item["_tc_id"]) for item in kept_sfx}
+
+    # 2. Max 1 active drawing per time window
+    draw_calls = sorted(
+        [tc for tc in tool_calls if tc.name == "add_drawing"],
+        key=lambda tc: _to_float((tc.arguments or {}).get("start"), 0.0),
+    )
+    kept_drawings: Dict[str, ToolCallSchema] = {}
+    last_draw_end: Optional[float] = None
+    for tc in draw_calls:
+        args = dict(tc.arguments or {})
+        ds = max(0.0, _to_float(args.get("start"), 0.0))
+        de = max(ds + 0.3, _to_float(args.get("end"), ds + 2.0))
+        if last_draw_end is not None and ds < last_draw_end - 1e-6:
+            if de <= last_draw_end + 0.3:
+                continue
+            ds = round(last_draw_end, 2)
+        pts = args.get("points")
+        if isinstance(pts, list):
+            args["points"] = [
+                {
+                    "x": round(max(0.0, min(1.0, _to_float(p.get("x"), 0.5))), 4),
+                    "y": round(max(0.0, min(1.0, _to_float(p.get("y"), 0.5))), 4),
+                }
+                for p in pts
+                if isinstance(p, dict)
+            ]
+        args["start"] = round(ds, 2)
+        args["end"] = round(de, 2)
+        kept_drawings[tc.id] = ToolCallSchema(
+            id=tc.id, name=tc.name, arguments=args, reason=tc.reason
+        )
+        last_draw_end = de
+
+    # 3. Non-overlapping timed crops
+    timed_crop_calls = sorted(
+        [
+            tc
+            for tc in tool_calls
+            if tc.name == "set_video_crop"
+            and (tc.arguments or {}).get("start") is not None
+            and (tc.arguments or {}).get("end") is not None
+        ],
+        key=lambda tc: _to_float((tc.arguments or {}).get("start"), 0.0),
+    )
+    kept_timed_crops: Dict[str, ToolCallSchema] = {}
+    last_crop_end: Optional[float] = None
+    for tc in timed_crop_calls:
+        args = dict(tc.arguments or {})
+        cs = max(0.0, _to_float(args.get("start"), 0.0))
+        ce = max(cs + 0.3, _to_float(args.get("end"), cs + 2.0))
+        if last_crop_end is not None and cs < last_crop_end - 1e-6:
+            if ce <= last_crop_end + 0.3:
+                continue
+            cs = round(last_crop_end, 2)
+        args["start"] = round(cs, 2)
+        args["end"] = round(ce, 2)
+        kept_timed_crops[tc.id] = ToolCallSchema(
+            id=tc.id, name=tc.name, arguments=args, reason=tc.reason
+        )
+        last_crop_end = ce
+
+    # 4. Assemble restrained list & clamp caption style safe bounds
+    out: List[ToolCallSchema] = []
+    for tc in tool_calls:
+        if tc.name == "add_sfx_clip":
+            if allowed_sfx_ids is None or tc.id in allowed_sfx_ids:
+                out.append(tc)
+        elif tc.name == "add_drawing":
+            if tc.id in kept_drawings:
+                out.append(kept_drawings[tc.id])
+        elif (
+            tc.name == "set_video_crop"
+            and (tc.arguments or {}).get("start") is not None
+            and (tc.arguments or {}).get("end") is not None
+        ):
+            if tc.id in kept_timed_crops:
+                out.append(kept_timed_crops[tc.id])
+        elif tc.name == "set_timed_crops":
+            args = dict(tc.arguments or {})
+            raw_list = args.get("crops") if isinstance(args.get("crops"), list) else []
+            sorted_list = sorted(
+                [c for c in raw_list if isinstance(c, dict)],
+                key=lambda c: _to_float(c.get("start"), 0.0),
+            )
+            non_overlap: List[Dict[str, Any]] = []
+            prev_end: Optional[float] = None
+            for c in sorted_list:
+                cs = max(0.0, _to_float(c.get("start"), 0.0))
+                ce = max(cs + 0.3, _to_float(c.get("end"), cs + 2.0))
+                if prev_end is not None and cs < prev_end - 1e-6:
+                    if ce <= prev_end + 0.3:
+                        continue
+                    cs = round(prev_end, 2)
+                nc = dict(c)
+                nc["start"] = round(cs, 2)
+                nc["end"] = round(ce, 2)
+                non_overlap.append(nc)
+                prev_end = ce
+            args["crops"] = non_overlap
+            out.append(ToolCallSchema(id=tc.id, name=tc.name, arguments=args, reason=tc.reason))
+        elif tc.name == "change_caption_style":
+            args = dict(tc.arguments or {})
+            if args.get("pos_x") is not None:
+                args["pos_x"] = round(max(0.08, min(0.92, _to_float(args.get("pos_x"), 0.5))), 4)
+            if args.get("pos_y") is not None:
+                args["pos_y"] = round(max(0.06, min(0.94, _to_float(args.get("pos_y"), 0.85))), 4)
+            if args.get("font_size") is not None:
+                args["font_size"] = max(12, min(72, int(_to_float(args.get("font_size"), 28))))
+            if args.get("max_words_per_line") is not None:
+                args["max_words_per_line"] = max(2, min(8, int(_to_float(args.get("max_words_per_line"), 4))))
+            out.append(ToolCallSchema(id=tc.id, name=tc.name, arguments=args, reason=tc.reason))
+        else:
+            out.append(tc)
+    return out
+
+
+def build_grounded_edit_plan(
+    prompt: str,
+    project_state: ProjectState,
+    tool_calls: List[ToolCallSchema],
+    transcript: Optional[Dict[str, Any]] = None,
+    visual_plan: Optional[Dict[str, Any]] = None,
+) -> Tuple[EditPlan, List[ToolCallSchema]]:
+    """
+    Builds a validated EditPlan separating global_settings, grounded situational_rules,
+    and restrained timeline_actions (including auto split-screen and timed crops).
+    """
+    lowered = (prompt or "").lower()
+    requested_aspect = parse_requested_aspect_ratio(prompt)
+    tts_intent = parse_tts_intent(prompt)
+
+    preserve_framing = should_preserve_manual_framing(prompt, project_state)
+    is_cond_split = False if preserve_framing else _is_conditional_split_screen_prompt(prompt)
+    split_intent = (
+        {"is_split_request": False, "is_followup_panel_update": False, "needs_vision": False}
+        if preserve_framing
+        else parse_split_screen_intent(prompt, project_state)
+    )
+    layout_mode: str = "auto"
+    if preserve_framing:
+        cur_ss = project_state.workspaceState.splitScreen
+        layout_mode = "split_screen" if (cur_ss is not None and cur_ss.enabled) else "single_crop"
+    elif not is_cond_split and (
+        split_intent.get("is_split_request")
+        or any(k in lowered for k in ("split screen", "split-screen", "stacked", "speaker on top"))
+    ):
+        layout_mode = "split_screen"
+    elif "single crop" in lowered or "no split" in lowered:
+        layout_mode = "single_crop"
+
+    # Evaluate situational rules strictly against clip evidence
+    raw_rules = parse_situational_rules(prompt)
+    evaluated_rules = evaluate_situational_rules(
+        raw_rules, project_state, transcript=transcript, visual_plan=visual_plan
+    )
+
+    working_calls = list(tool_calls)
+    if preserve_framing:
+        working_calls = [tc for tc in working_calls if tc.name not in FRAMING_TOOL_NAMES]
+
+    # Strict TTS Gate: never allow voiceover/TTS items unless explicitly requested
+    if not tts_intent["enabled"]:
+        working_calls = [
+            tc
+            for tc in working_calls
+            if tc.name != "generate_voiceover"
+            and not (
+                tc.name == "add_sfx_clip"
+                and is_tts_asset(
+                    str((tc.arguments or {}).get("name") or (tc.arguments or {}).get("sfx_name") or ""),
+                    url=str((tc.arguments or {}).get("url") or ""),
+                )
+            )
+        ]
+
+    # Deterministically enforce requested aspect ratio (including 9:16 vertical short prompts)
+    if requested_aspect is not None:
+        has_matching_fmt = any(
+            tc.name == "change_video_format"
+            and (tc.arguments or {}).get("aspect_ratio") == requested_aspect
+            for tc in working_calls
+        )
+        working_calls = [tc for tc in working_calls if tc.name != "change_video_format"]
+        working_calls.insert(
+            0,
+            ToolCallSchema(
+                id=f"tc_{uuid.uuid4().hex[:8]}",
+                name="change_video_format",
+                arguments={"aspect_ratio": requested_aspect},
+                reason=f"Requested {requested_aspect} aspect ratio",
+            )
+            if not has_matching_fmt
+            else next(
+                tc
+                for tc in tool_calls
+                if tc.name == "change_video_format"
+                and (tc.arguments or {}).get("aspect_ratio") == requested_aspect
+            ),
+        )
+
+    effective_aspect = requested_aspect or project_state.workspaceState.targetAspectRatio
+    for tc in working_calls:
+        if tc.name == "change_video_format" and (tc.arguments or {}).get("aspect_ratio") in {"16:9", "9:16", "1:1"}:
+            effective_aspect = tc.arguments["aspect_ratio"]
+
+    # Remove ungrounded conditional effects if all situational rules were skipped
+    # and the prompt has no unconditional request for that effect.
+    if evaluated_rules and all(not r.applied for r in evaluated_rules):
+        cond_acts_low = " ".join(r.action_description.lower() for r in evaluated_rules)
+        prompt_without_rules = prompt
+        for r in evaluated_rules:
+            prompt_without_rules = prompt_without_rules.replace(r.condition, "").replace(r.action_description, "")
+        pw_low = prompt_without_rules.lower()
+        if any(k in cond_acts_low for k in ("zoom", "punch")) and "zoom" not in pw_low and "punch" not in pw_low:
+            working_calls = [tc for tc in working_calls if tc.name != "add_zoom_effect"]
+        if any(k in cond_acts_low for k in ("sfx", "sound")) and "sfx" not in pw_low and "sound" not in pw_low:
+            working_calls = [
+                tc
+                for tc in working_calls
+                if tc.name != "add_sfx_clip"
+                or is_tts_asset(
+                    str((tc.arguments or {}).get("name") or (tc.arguments or {}).get("sfx_name") or ""),
+                    url=str((tc.arguments or {}).get("url") or ""),
+                )
+            ]
+        if any(k in cond_acts_low for k in ("arrow", "circle", "draw", "box", "highlight")) and not any(
+            k in pw_low for k in ("arrow", "circle", "draw", "box", "rect")
+        ):
+            working_calls = [tc for tc in working_calls if tc.name != "add_drawing"]
+
+    # Strip ungrounded conditional mute/duck calls when audio rules did not match
+    if evaluated_rules and not _is_explicit_full_video_mute(prompt):
+        audio_rules = [
+            r
+            for r in evaluated_rules
+            if any(k in r.action_description.lower() for k in ("mute", "duck", "bleep", "censor", "silence", "lower"))
+        ]
+        if audio_rules and all(not r.applied for r in audio_rules):
+            has_audio_range = bool(
+                re.search(
+                    r"\b(?:mute|duck|lower|silence|volume)\b[^.;\n]{0,30}?\b(?:from|at|between|first|starting)\s+\d",
+                    lowered,
+                )
+            )
+            if not has_audio_range:
+                working_calls = [
+                    tc
+                    for tc in working_calls
+                    if tc.name != "edit_video_audio"
+                    or "voiceover" in str(tc.reason or "").lower()
+                    or "voiceover" in str((tc.arguments or {}).get("label") or "").lower()
+                ]
+
+    # Validate/build split-screen & single-panel calls
+    def _panel_to_arg(panel: SplitScreenPanel) -> Dict[str, Any]:
+        return {
+            "source_id": panel.sourceId,
+            "crop_enabled": panel.cropEnabled,
+            "crop": panel.crop.model_dump(),
+            **({"label": panel.label} if panel.label else {}),
+            "volume": panel.volume,
+        }
+
+    split_layout: Optional[SplitScreenLayout] = None
+    if preserve_framing:
+        split_layout = project_state.workspaceState.splitScreen
+        working_calls = [tc for tc in working_calls if tc.name not in FRAMING_TOOL_NAMES]
+    elif split_intent.get("disable"):
+        working_calls = [tc for tc in working_calls if tc.name not in {"set_split_screen", "update_split_panel"}]
+        working_calls.append(
+            ToolCallSchema(
+                id=f"tc_{uuid.uuid4().hex[:8]}",
+                name="set_split_screen",
+                arguments={"enabled": False},
+                reason="Disabled split-screen layout",
+            )
+        )
+    elif split_intent.get("swap") and project_state.workspaceState.splitScreen is not None:
+        cur_ss = project_state.workspaceState.splitScreen
+        cur_top = cur_ss.topPanel or SplitScreenPanel(sourceId="primary", cropEnabled=True, crop=cur_ss.topCrop)
+        cur_bot = cur_ss.bottomPanel or SplitScreenPanel(sourceId="primary", cropEnabled=True, crop=cur_ss.bottomCrop)
+        split_layout = SplitScreenLayout(
+            enabled=True,
+            mode=cur_ss.mode,
+            topRatio=cur_ss.topRatio,
+            topPanel=cur_bot.model_copy(),
+            bottomPanel=cur_top.model_copy(),
+            topCrop=cur_bot.crop.model_copy(),
+            bottomCrop=cur_top.crop.model_copy(),
+            start=cur_ss.start,
+            end=cur_ss.end,
+        )
+        working_calls = [tc for tc in working_calls if tc.name not in {"set_split_screen", "update_split_panel"}]
+        working_calls.append(
+            ToolCallSchema(
+                id=f"tc_{uuid.uuid4().hex[:8]}",
+                name="set_split_screen",
+                arguments={
+                    "enabled": True,
+                    "mode": split_layout.mode,
+                    "top_ratio": split_layout.topRatio,
+                    "top_panel": _panel_to_arg(split_layout.topPanel),
+                    "bottom_panel": _panel_to_arg(split_layout.bottomPanel),
+                    "top_crop": split_layout.topCrop.model_dump(),
+                    "bottom_crop": split_layout.bottomCrop.model_dump(),
+                },
+                reason="Swapped top and bottom split-screen panels",
+            )
+        )
+    elif split_intent.get("is_followup_panel_update") and project_state.workspaceState.splitScreen is not None:
+        cur_ss = project_state.workspaceState.splitScreen
+        target_key = str(split_intent.get("target_panel") or "bottom")
+        other_key = "bottom" if target_key == "top" else "top"
+        pinfo = split_intent.get(target_key) or {}
+        cur_target = (cur_ss.topPanel if target_key == "top" else cur_ss.bottomPanel) or SplitScreenPanel(
+            sourceId="primary",
+            cropEnabled=True,
+            crop=(cur_ss.topCrop if target_key == "top" else cur_ss.bottomCrop),
+        )
+        cur_other = (cur_ss.topPanel if other_key == "top" else cur_ss.bottomPanel) or SplitScreenPanel(
+            sourceId="primary",
+            cropEnabled=True,
+            crop=(cur_ss.topCrop if other_key == "top" else cur_ss.bottomCrop),
+        )
+        llm_patch_tc = next((tc for tc in working_calls if tc.name == "update_split_panel"), None)
+        llm_args = dict(llm_patch_tc.arguments or {}) if llm_patch_tc else {}
+
+        next_source_id = str(pinfo.get("source_id") or llm_args.get("source_id") or cur_target.sourceId)
+        crop_enabled_flag = pinfo.get("crop_enabled")
+        if crop_enabled_flag is None and "crop_enabled" in llm_args:
+            crop_enabled_flag = bool(llm_args["crop_enabled"])
+        next_crop_enabled = bool(cur_target.cropEnabled if crop_enabled_flag is None else crop_enabled_flag)
+
+        next_crop = cur_target.crop.model_copy()
+        if next_crop_enabled:
+            exclude_rect = cur_other.crop if (next_source_id == cur_other.sourceId and cur_other.cropEnabled) else None
+            vis_box = _resolve_panel_crop_box(
+                visual_plan,
+                str(pinfo.get("query") or "primary subject"),
+                target_key,
+                exclude_box=exclude_rect,
+            )
+            if vis_box is not None:
+                out_w_f, out_h_f = resolve_canvas_dimensions(effective_aspect)
+                tr_f = max(0.15, min(0.85, float(cur_ss.topRatio)))
+                if getattr(cur_ss, "mode", "vertical_stack") == "horizontal":
+                    lw_f = max(2, (int(round(out_w_f * tr_f)) // 2) * 2)
+                    pw_f, ph_f = (lw_f, out_h_f) if target_key == "top" else (max(2, out_w_f - lw_f), out_h_f)
+                else:
+                    th_f = max(2, (int(round(out_h_f * tr_f)) // 2) * 2)
+                    pw_f, ph_f = (out_w_f, th_f) if target_key == "top" else (out_w_f, max(2, out_h_f - th_f))
+                if next_source_id == "primary":
+                    sw_f, sh_f = project_state.sourceVideo.width, project_state.sourceVideo.height
+                else:
+                    sec_f = next((sv for sv in (project_state.secondaryVideos or []) if sv.id == next_source_id), None)
+                    sw_f, sh_f = (sec_f.width, sec_f.height) if sec_f else (None, None)
+                proj_f = project_subject_crop_to_panel(vis_box, sw_f, sh_f, pw_f, ph_f, padding=0.0)
+                next_crop = VideoCropRect(
+                    x=proj_f["x"],
+                    y=proj_f["y"],
+                    w=proj_f["w"],
+                    h=proj_f["h"],
+                    fitMode=vis_box.fitMode,
+                )
+            elif isinstance(llm_args.get("crop"), dict):
+                rc = llm_args["crop"]
+                next_crop = VideoCropRect(
+                    x=float(rc.get("x", 0.0)),
+                    y=float(rc.get("y", 0.0)),
+                    w=float(rc.get("w", 1.0)),
+                    h=float(rc.get("h", 1.0)),
+                    fitMode="contain" if rc.get("fit_mode") == "contain" else "cover",
+                )
+        else:
+            next_crop = VideoCropRect(x=0.0, y=0.0, w=1.0, h=1.0, fitMode="contain")
+
+        next_vol = (
+            float(pinfo["volume"])
+            if pinfo.get("volume") is not None
+            else (
+                float(llm_args["volume"])
+                if llm_args.get("volume") is not None
+                else (0.0 if (next_source_id != cur_target.sourceId and next_source_id != "primary") else cur_target.volume)
+            )
+        )
+        next_label = (
+            str(pinfo["query"])
+            if next_crop_enabled and pinfo.get("query") and pinfo.get("query") != "primary subject"
+            else (llm_args.get("label") or cur_target.label)
+        )
+        patched_panel = SplitScreenPanel(
+            sourceId=next_source_id,
+            cropEnabled=next_crop_enabled,
+            crop=next_crop,
+            label=next_label,
+            volume=next_vol,
+        )
+        split_layout = SplitScreenLayout(
+            enabled=True,
+            mode=cur_ss.mode,
+            topRatio=cur_ss.topRatio,
+            topPanel=patched_panel if target_key == "top" else cur_other,
+            bottomPanel=patched_panel if target_key == "bottom" else cur_other,
+            topCrop=patched_panel.crop if target_key == "top" else cur_other.crop,
+            bottomCrop=patched_panel.crop if target_key == "bottom" else cur_other.crop,
+            start=cur_ss.start,
+            end=cur_ss.end,
+        )
+        working_calls = [tc for tc in working_calls if tc.name not in {"set_split_screen", "update_split_panel", "set_video_crop"}]
+        working_calls.append(
+            ToolCallSchema(
+                id=f"tc_{uuid.uuid4().hex[:8]}",
+                name="update_split_panel",
+                arguments={
+                    "panel": target_key,
+                    "source_id": patched_panel.sourceId,
+                    "crop_enabled": patched_panel.cropEnabled,
+                    "crop": patched_panel.crop.model_dump(),
+                    **({"label": patched_panel.label} if patched_panel.label else {}),
+                    "volume": patched_panel.volume,
+                },
+                reason=f"Updated {target_key} split-screen panel while preserving {other_key} panel",
+            )
+        )
+    elif split_intent.get("is_split_request") and not is_cond_split:
+        llm_split_tc = next((tc for tc in working_calls if tc.name == "set_split_screen"), None)
+        llm_args = dict(llm_split_tc.arguments or {}) if llm_split_tc else {}
+
+        out_w, out_h = resolve_canvas_dimensions(effective_aspect)
+        split_mode = split_intent.get("mode", "vertical_stack")
+        split_top_ratio = max(0.15, min(0.85, float(split_intent.get("top_ratio", 0.5))))
+
+        def _panel_dims(pkey: str) -> Tuple[int, int]:
+            if split_mode == "horizontal":
+                lw = max(2, (int(round(out_w * split_top_ratio)) // 2) * 2)
+                return (lw, out_h) if pkey == "top" else (max(2, out_w - lw), out_h)
+            th = max(2, (int(round(out_h * split_top_ratio)) // 2) * 2)
+            return (out_w, th) if pkey == "top" else (out_w, max(2, out_h - th))
+
+        def _build_explicit_panel(pkey: str, exclude_rect: Optional[VideoCropRect]) -> SplitScreenPanel:
+            pinfo = split_intent.get(pkey) or {}
+            llm_p = llm_args.get(f"{pkey}_panel") or llm_args.get(f"{pkey}Panel") or {}
+            llm_c = llm_args.get(f"{pkey}_crop") or llm_args.get(f"{pkey}Crop") or (llm_p.get("crop") if isinstance(llm_p, dict) else {})
+            src_id = str(pinfo.get("source_id") or (llm_p.get("source_id") if isinstance(llm_p, dict) else None) or "primary")
+            crop_en = bool(pinfo.get("crop_enabled"))
+            if crop_en:
+                vis_box = _resolve_panel_crop_box(
+                    visual_plan,
+                    str(pinfo.get("query") or "primary subject"),
+                    pkey,
+                    exclude_box=exclude_rect,
+                )
+                raw_rect: Optional[VideoCropRect] = None
+                if vis_box is not None:
+                    raw_rect = vis_box
+                else:
+                    norm_llm = normalize_vision_box(llm_c)
+                    if norm_llm is not None:
+                        raw_rect = VideoCropRect(
+                            x=norm_llm["x"],
+                            y=norm_llm["y"],
+                            w=norm_llm["w"],
+                            h=norm_llm["h"],
+                            fitMode="contain" if isinstance(llm_c, dict) and llm_c.get("fit_mode") == "contain" else "cover",
+                        )
+                if raw_rect is not None:
+                    if src_id == "primary":
+                        src_w = project_state.sourceVideo.width
+                        src_h = project_state.sourceVideo.height
+                    else:
+                        sec_obj = next((sv for sv in (project_state.secondaryVideos or []) if sv.id == src_id), None)
+                        src_w = sec_obj.width if sec_obj else None
+                        src_h = sec_obj.height if sec_obj else None
+                    pw, ph = _panel_dims(pkey)
+                    proj = project_subject_crop_to_panel(raw_rect, src_w, src_h, pw, ph, padding=0.0)
+                    crop_rect = VideoCropRect(
+                        x=proj["x"],
+                        y=proj["y"],
+                        w=proj["w"],
+                        h=proj["h"],
+                        fitMode=raw_rect.fitMode,
+                    )
+                else:
+                    # Vision & LLM produced no bounding box; avoid arbitrary left-edge slicing
+                    crop_rect = (
+                        VideoCropRect(x=0.0, y=0.0, w=1.0, h=0.5, fitMode="contain")
+                        if pkey == "top"
+                        else VideoCropRect(x=0.0, y=0.5, w=1.0, h=0.5, fitMode="contain")
+                    )
+            else:
+                crop_rect = VideoCropRect(x=0.0, y=0.0, w=1.0, h=1.0, fitMode="contain")
+            vol = float(pinfo.get("volume", 1.0 if src_id == "primary" else 0.0))
+            lbl = str(pinfo.get("query") or "") or ("original video" if not crop_en and src_id == "primary" else None)
+            return SplitScreenPanel(
+                sourceId=src_id,
+                cropEnabled=crop_en,
+                crop=crop_rect,
+                label=lbl if lbl and lbl != "primary subject" else None,
+                volume=vol,
+            )
+
+        top_panel = _build_explicit_panel("top", None)
+        bot_exclude = top_panel.crop if (top_panel.cropEnabled and top_panel.sourceId == (split_intent.get("bottom") or {}).get("source_id", "primary")) else None
+        bot_panel = _build_explicit_panel("bottom", bot_exclude)
+
+        candidate_split = SplitScreenLayout(
+            enabled=True,
+            mode=split_intent.get("mode", "vertical_stack"),
+            topRatio=float(split_intent.get("top_ratio", 0.5)),
+            topPanel=top_panel,
+            bottomPanel=bot_panel,
+            topCrop=top_panel.crop,
+            bottomCrop=bot_panel.crop,
+        )
+        if not is_overlapping_split_layout(candidate_split, strict=False, max_iou=0.80):
+            split_layout = candidate_split
+            working_calls = [tc for tc in working_calls if tc.name not in {"set_split_screen", "update_split_panel", "set_video_crop"}]
+            working_calls.append(
+                ToolCallSchema(
+                    id=f"tc_{uuid.uuid4().hex[:8]}",
+                    name="set_split_screen",
+                    arguments={
+                        "enabled": True,
+                        "mode": split_layout.mode,
+                        "top_ratio": split_layout.topRatio,
+                        "top_panel": _panel_to_arg(top_panel),
+                        "bottom_panel": _panel_to_arg(bot_panel),
+                        "top_crop": split_layout.topCrop.model_dump(),
+                        "bottom_crop": split_layout.bottomCrop.model_dump(),
+                    },
+                    reason="Configured 2-panel multi-source split-screen layout",
+                )
+            )
+    else:
+        # Conditional / auto split-screen path (strict guard)
+        split_layout = detect_auto_split_screen(
+            visual_plan,
+            project_state,
+            layout_mode=layout_mode,  # type: ignore[arg-type]
+            target_aspect_ratio=effective_aspect,
+        )
+        rejected_split = False
+        validated_calls: List[ToolCallSchema] = []
+        for tc in working_calls:
+            if tc.name != "set_split_screen":
+                validated_calls.append(tc)
+                continue
+            args = tc.arguments or {}
+            if not bool(args.get("enabled", True)):
+                validated_calls.append(tc)
+                continue
+            overlapping = is_overlapping_split_layout(args, strict=True, max_iou=0.35)
+            unconfirmed_cond = is_cond_split and split_layout is None
+            if overlapping or unconfirmed_cond:
+                rejected_split = True
+                continue
+            validated_calls.append(tc)
+        working_calls = validated_calls
+
+        if rejected_split:
+            split_layout = None
+            layout_mode = "single_crop"
+            if (
+                project_state.workspaceState.splitScreen is not None
+                and project_state.workspaceState.splitScreen.enabled
+            ):
+                working_calls.append(
+                    ToolCallSchema(
+                        id=f"tc_{uuid.uuid4().hex[:8]}",
+                        name="set_split_screen",
+                        arguments={"enabled": False},
+                        reason="Disabled overlapping/unconfirmed split-screen layout",
+                    )
+                )
+
+        if (rejected_split or (is_cond_split and split_layout is None)) and not any(
+            tc.name == "set_video_crop" for tc in working_calls
+        ):
+            working_calls.append(
+                ToolCallSchema(
+                    id=f"tc_{uuid.uuid4().hex[:8]}",
+                    name="set_video_crop",
+                    arguments=_build_single_subject_cover_crop(
+                        visual_plan,
+                        project_state=project_state,
+                        target_aspect_ratio=effective_aspect,
+                    ),
+                    reason="Single-camera fallback: center cover crop on main subject",
+                )
+            )
+
+        # Auto-detect split-screen if appropriate and not already emitted
+        if (
+            split_layout is not None
+            and split_layout.enabled
+            and not any(tc.name == "set_split_screen" for tc in working_calls)
+            and (
+                layout_mode == "split_screen"
+                or (
+                    visual_plan is not None
+                    and effective_aspect == "9:16"
+                    and (project_state.workspaceState.splitScreen is None or not project_state.workspaceState.splitScreen.enabled)
+                )
+            )
+        ):
+            working_calls.append(
+                ToolCallSchema(
+                    id=f"tc_{uuid.uuid4().hex[:8]}",
+                    name="set_split_screen",
+                    arguments={
+                        "enabled": True,
+                        "top_ratio": split_layout.topRatio,
+                        "top_crop": split_layout.topCrop.model_dump(),
+                        "bottom_crop": split_layout.bottomCrop.model_dump(),
+                        **(
+                            {"start": split_layout.start, "end": split_layout.end}
+                            if split_layout.start is not None and split_layout.end is not None
+                            else {}
+                        ),
+                    },
+                    reason="Auto-detected split-screen layout for speaker + main action",
+                )
+            )
+
+    if not preserve_framing and effective_aspect in {"9:16", "1:1"} and not _prompt_requests_contain_fit(prompt):
+        out_w_sc, out_h_sc = resolve_canvas_dimensions(effective_aspect)
+        for tc in working_calls:
+            if tc.name != "set_video_crop" or not isinstance(tc.arguments, dict):
+                continue
+            c_args = dict(tc.arguments)
+            cx = _to_float(c_args.get("x"), 0.0)
+            cy = _to_float(c_args.get("y"), 0.0)
+            cw = _to_float(c_args.get("w"), 1.0)
+            ch = _to_float(c_args.get("h"), 1.0)
+            raw_fit = str(c_args.get("fit_mode") or c_args.get("fitMode") or "").lower()
+            is_reset_box = cx <= 0.005 and cy <= 0.005 and cw >= 0.99 and ch >= 0.99 and raw_fit == "contain"
+            if is_reset_box:
+                continue
+            c_args["fit_mode"] = "cover"
+            if cw >= 0.45 and ch >= 0.45:
+                proj_sc = project_subject_crop_to_panel(
+                    {"x": cx, "y": cy, "w": cw, "h": ch},
+                    project_state.sourceVideo.width,
+                    project_state.sourceVideo.height,
+                    out_w_sc,
+                    out_h_sc,
+                    padding=0.0,
+                )
+                c_args.update(proj_sc)
+            tc.arguments = c_args
+
+    working_calls = enforce_audio_edit_safety(working_calls, project_state, prompt=prompt)
+    working_calls = enforce_speed_edit_safety(
+        working_calls, project_state, prompt=prompt, evaluated_rules=evaluated_rules
+    )
+    restrained_calls = enforce_visual_polish_restraint(working_calls, project_state)
+
+    # Extract global settings from resolved tool calls + project state
+    resolved_aspect = project_state.workspaceState.targetAspectRatio
+    for tc in restrained_calls:
+        if tc.name == "change_video_format" and (tc.arguments or {}).get("aspect_ratio") in {"16:9", "9:16", "1:1"}:
+            resolved_aspect = tc.arguments["aspect_ratio"]
+
+    style_tc = next((tc for tc in restrained_calls if tc.name == "change_caption_style"), None)
+    style_args = dict(style_tc.arguments or {}) if style_tc else {}
+    cur_style = project_state.captionStyle
+    has_named_pos_without_xy = (
+        style_args.get("position") in {"top", "middle", "bottom"}
+        and style_args.get("pos_x") is None
+        and style_args.get("pos_y") is None
+    )
+    resolved_pos_x = (
+        None
+        if ("pos_x" in style_args and style_args.get("pos_x") is None) or has_named_pos_without_xy
+        else (style_args.get("pos_x") if style_args.get("pos_x") is not None else cur_style.posX)
+    )
+    resolved_pos_y = (
+        None
+        if ("pos_y" in style_args and style_args.get("pos_y") is None) or has_named_pos_without_xy
+        else (style_args.get("pos_y") if style_args.get("pos_y") is not None else cur_style.posY)
+    )
+    cap_style_plan = EditPlanCaptionStyle(
+        preset=style_args.get("preset") or cur_style.preset,
+        font_family=style_args.get("font_family") or cur_style.fontFamily,
+        font_size=style_args.get("font_size") if style_args.get("font_size") is not None else cur_style.fontSize,
+        text_color=style_args.get("text_color") or cur_style.textColor,
+        highlight_color=style_args.get("highlight_color") or cur_style.highlightColor,
+        position=style_args.get("position") or cur_style.position,
+        is_bold=style_args.get("is_bold") if isinstance(style_args.get("is_bold"), bool) else cur_style.isBold,
+        pos_x=resolved_pos_x,
+        pos_y=resolved_pos_y,
+        max_words_per_line=style_args.get("max_words_per_line") if style_args.get("max_words_per_line") is not None else cur_style.maxWordsPerLine,
+    )
+
+    intro_hook_text: Optional[str] = None
+    intro_hook_tts = False
+    for tc in restrained_calls:
+        if tc.name == "generate_voiceover" and tts_intent["enabled"]:
+            intro_hook_text = str((tc.arguments or {}).get("text") or "").strip() or intro_hook_text
+            intro_hook_tts = True
+        elif tc.name == "add_sfx_clip" and tts_intent["enabled"]:
+            a = tc.arguments or {}
+            if is_tts_asset(str(a.get("name") or a.get("sfx_name") or ""), url=str(a.get("url") or "")):
+                intro_hook_tts = True
+        elif tc.name == "add_caption" and (tc.arguments or {}).get("kind") == "intro_hook":
+            intro_hook_text = str((tc.arguments or {}).get("text") or "").strip() or intro_hook_text
+
+    cut_dead_air = any(tc.name == "remove_time_ranges" for tc in restrained_calls)
+
+    timed_crops_list: List[VideoCropRect] = []
+    for tc in restrained_calls:
+        args = tc.arguments or {}
+        if tc.name == "set_video_crop" and args.get("start") is not None and args.get("end") is not None:
+            timed_crops_list.append(
+                VideoCropRect(
+                    x=float(args.get("x", 0.0)),
+                    y=float(args.get("y", 0.0)),
+                    w=float(args.get("w", 1.0)),
+                    h=float(args.get("h", 1.0)),
+                    start=float(args["start"]),
+                    end=float(args["end"]),
+                    fitMode="cover" if args.get("fit_mode") == "cover" else "contain",
+                )
+            )
+        elif tc.name == "set_timed_crops" and isinstance(args.get("crops"), list):
+            for c in args["crops"]:
+                if isinstance(c, dict):
+                    timed_crops_list.append(
+                        VideoCropRect(
+                            x=float(c.get("x", 0.0)),
+                            y=float(c.get("y", 0.0)),
+                            w=float(c.get("w", 1.0)),
+                            h=float(c.get("h", 1.0)),
+                            start=float(c["start"]) if c.get("start") is not None else None,
+                            end=float(c["end"]) if c.get("end") is not None else None,
+                            fitMode="cover" if c.get("fit_mode") == "cover" else "contain",
+                        )
+                    )
+
+    timeline_actions = [
+        EditPlanTimelineAction(
+            tool_name=tc.name,
+            arguments=dict(tc.arguments or {}),
+            start=(
+                float(tc.arguments["start"])
+                if isinstance(tc.arguments, dict) and tc.arguments.get("start") is not None
+                else (
+                    float(tc.arguments["start_time"])
+                    if isinstance(tc.arguments, dict) and tc.arguments.get("start_time") is not None
+                    else None
+                )
+            ),
+            end=(
+                float(tc.arguments["end"])
+                if isinstance(tc.arguments, dict) and tc.arguments.get("end") is not None
+                else (
+                    float(tc.arguments["end_time"])
+                    if isinstance(tc.arguments, dict) and tc.arguments.get("end_time") is not None
+                    else None
+                )
+            ),
+            reason=tc.reason,
+        )
+        for tc in restrained_calls
+    ]
+
+    edit_plan = EditPlan(
+        global_settings=EditPlanGlobalSettings(
+            aspect_ratio=resolved_aspect,  # type: ignore[arg-type]
+            layout_mode=layout_mode,  # type: ignore[arg-type]
+            cut_dead_air=cut_dead_air,
+            intro_hook_text=intro_hook_text,
+            intro_hook_tts=intro_hook_tts,
+            caption_style=cap_style_plan,
+        ),
+        situational_rules=evaluated_rules,
+        timeline_actions=timeline_actions,
+        split_screen=split_layout,
+        timed_crops=timed_crops_list,
+    )
+    return edit_plan, restrained_calls
 
 
 def process_ai_edit(
@@ -4379,14 +7053,66 @@ def process_ai_edit(
         intent, router_used = _classify_prompt_intent_with_ai(prompt)
     print(f"[AI Edit] intent={intent} ({router_used}) deep_think={deep_think}", flush=True)
 
+    visual_plan_ref: Optional[Dict[str, Any]] = None
+
     def _with_router_tag(res: AiEditResponse) -> AiEditResponse:
+        from services.qa_verifier import run_pre_delivery_self_check
+
         if router_used != "keyword-fast-path":
             res.route_used = f"{res.route_used} [router: {router_used}]"
         if deep_think and "[Deep Think]" not in res.route_used:
             res.route_used = f"{res.route_used} [Deep Think]"
+        plan, restrained = build_grounded_edit_plan(
+            prompt=prompt,
+            project_state=project_state,
+            tool_calls=res.tool_calls,
+            transcript=transcript,
+            visual_plan=visual_plan_ref,
+        )
+        if not parse_tts_intent(prompt)["enabled"]:
+            res.generated_assets = []
+        ws_dir = transcripts_dir.parent
+        checked_calls, checked_plan, qa_report = run_pre_delivery_self_check(
+            prompt=prompt,
+            project_state=project_state,
+            tool_calls=restrained,
+            edit_plan=plan,
+            downloads_dir=ws_dir / "downloads",
+            workspace_dir=ws_dir,
+            auto_captions=res.auto_captions,
+            max_review_rounds=3,
+        )
+        res.tool_calls = checked_calls
+        res.edit_plan = checked_plan
+        res.qa_report = qa_report.model_dump()
         return res
 
+    split_intent_for_vision = parse_split_screen_intent(prompt, project_state)
+
     if intent == "viral_discovery":
+        if split_intent_for_vision.get("needs_vision") and project_state.tracks.clips:
+            try:
+                tl_text = _format_timeline_transcript_for_llm(
+                    transcript,
+                    project_state.tracks.clips,
+                    max_segments=40,
+                    max_chars=3500,
+                )
+                planned = plan_visual_edits_with_gemini(
+                    prompt=prompt,
+                    project_state=project_state,
+                    transcript_tl_text=tl_text,
+                    downloads_dir=transcripts_dir.parent / "downloads",
+                    sfx_assets=sfx_assets,
+                    deep_think=deep_think,
+                    director_brief=director_brief,
+                    split_intent=split_intent_for_vision if split_intent_for_vision.get("is_split_request") else None,
+                    uploads_dir=transcripts_dir.parent / "uploads",
+                )
+                if planned is not None:
+                    visual_plan_ref, _ = planned
+            except Exception:
+                pass
         try:
             return _with_router_tag(
                 _run_gemini_viral_pipeline(
@@ -4411,7 +7137,10 @@ def process_ai_edit(
     run_vision = (
         bool(director_brief.get("needs_vision"))
         if director_brief is not None
-        else should_use_visual_planner(prompt, project_state)
+        else (
+            should_use_visual_planner(prompt, project_state)
+            or bool(split_intent_for_vision.get("needs_vision"))
+        )
     )
     if run_vision and project_state.tracks.clips:
         try:
@@ -4429,9 +7158,12 @@ def process_ai_edit(
                 sfx_assets=sfx_assets,
                 deep_think=deep_think,
                 director_brief=director_brief,
+                split_intent=split_intent_for_vision if split_intent_for_vision.get("is_split_request") else None,
+                uploads_dir=transcripts_dir.parent / "uploads",
             )
             if planned is not None:
                 visual_plan, planner_model = planned
+                visual_plan_ref = visual_plan
         except Exception:
             visual_plan = None
             planner_model = None
@@ -4449,7 +7181,9 @@ def process_ai_edit(
             if transcript
             else []
         )
-        direct_calls = convert_visual_plan_to_tool_calls(visual_plan, sfx_assets)
+        direct_calls = convert_visual_plan_to_tool_calls(
+            visual_plan, sfx_assets, project_state=project_state
+        )
         direct_calls = _enrich_sfx_tool_calls(direct_calls, sfx_assets or [])
         direct_calls, _ = _enforce_crop_and_zoom_intent(
             prompt,
@@ -4513,7 +7247,9 @@ def process_ai_edit(
         if visual_plan is not None and (
             visual_plan.get("planned_steps") or visual_plan.get("detected_moments")
         ):
-            direct_calls = convert_visual_plan_to_tool_calls(visual_plan, sfx_assets)
+            direct_calls = convert_visual_plan_to_tool_calls(
+                visual_plan, sfx_assets, project_state=project_state
+            )
             direct_calls = _enrich_sfx_tool_calls(direct_calls, sfx_assets or [])
             direct_calls, _ = _enforce_crop_and_zoom_intent(
                 prompt,

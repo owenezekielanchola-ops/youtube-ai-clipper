@@ -30,6 +30,7 @@ from schemas import (
     ProjectState,
     ReferenceStyleRequest,
     ReferenceStyleResponse,
+    SecondaryVideo,
     SfxAsset,
     SfxUpdateRequest,
     SourceVideo,
@@ -78,10 +79,13 @@ from services.transcription import (
 )
 from services.youtube_ingest import (
     IngestValidationError,
+    _find_ffmpeg,
+    _probe_media_duration,
     download_youtube_clip_segments,
     extract_youtube_audio_and_meta,
     ingest_youtube_video,
     parse_explicit_clip_range,
+    probe_media_dimensions,
     remap_clips_and_transcript_for_segments,
 )
 
@@ -91,7 +95,7 @@ WORKSPACE_DIR = ROOT_DIR / "workspace_data"
 
 load_dotenv(BASE_DIR / ".env")
 
-for sub in ("downloads", "transcripts", "projects", "exports", "sfx"):
+for sub in ("downloads", "transcripts", "projects", "exports", "sfx", "tts", "uploads"):
     (WORKSPACE_DIR / sub).mkdir(parents=True, exist_ok=True)
 
 async def _periodic_model_refresh_loop() -> None:
@@ -432,6 +436,8 @@ async def ingest_video_endpoint(req: IngestRequest) -> IngestResponse:
                         title=meta["title"],
                         thumbnail=meta["thumbnail"],
                         originalDuration=round(final_duration, 2),
+                        width=seg_data.get("width"),
+                        height=seg_data.get("height"),
                         heatmap=[HeatmapPoint(**pt) for pt in remapped_heatmap],
                         audioPeaks=seg_data["audio_peaks"],
                     ),
@@ -505,6 +511,8 @@ async def ingest_video_endpoint(req: IngestRequest) -> IngestResponse:
                 title=ingest_data["title"],
                 thumbnail=ingest_data["thumbnail"],
                 originalDuration=duration,
+                width=ingest_data.get("width"),
+                height=ingest_data.get("height"),
                 heatmap=[HeatmapPoint(**pt) for pt in ingest_data["heatmap"]],
                 audioPeaks=ingest_data["audio_peaks"],
             ),
@@ -624,6 +632,7 @@ async def upload_sfx_endpoint(
     name: Optional[str] = Form(None),
     tags: Optional[str] = Form(None),
     description: Optional[str] = Form(""),
+    use_case: Optional[str] = Form(None),
 ) -> Dict[str, Any]:
     raw = await file.read()
     parsed_tags: Optional[List[str]] = None
@@ -638,6 +647,7 @@ async def upload_sfx_endpoint(
             name=name,
             tags=parsed_tags,
             description=description or "",
+            use_case=use_case,
         )
         return {"asset": asset.model_dump()}
     except ValueError as exc:
@@ -655,6 +665,7 @@ async def update_sfx_endpoint(sfx_id: str, req: SfxUpdateRequest) -> Dict[str, A
         name=req.name,
         tags=req.tags,
         description=req.description,
+        use_case=req.use_case,
     )
     if updated is None:
         raise HTTPException(status_code=404, detail="SFX asset not found.")
@@ -667,6 +678,66 @@ async def delete_sfx_endpoint(sfx_id: str) -> Dict[str, str]:
     if not deleted:
         raise HTTPException(status_code=404, detail="SFX asset not found.")
     return {"status": "deleted", "id": sfx_id}
+
+
+_ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
+
+
+@app.post("/api/media/upload-secondary")
+async def upload_secondary_video_endpoint(
+    file: UploadFile = File(...),
+    name: Optional[str] = Form(None),
+) -> Dict[str, Any]:
+    raw_name = Path(file.filename or "secondary.mp4").name
+    ext = Path(raw_name).suffix.lower() or ".mp4"
+    if ext not in _ALLOWED_VIDEO_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported video format '{ext}'. Allowed: {', '.join(sorted(_ALLOWED_VIDEO_EXTS))}",
+        )
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
+
+    uploads_dir = (WORKSPACE_DIR / "uploads").resolve()
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    vid_id = f"sec_{uuid.uuid4().hex[:10]}"
+    dest_path = (uploads_dir / f"{vid_id}{ext}").resolve()
+    if not dest_path.is_relative_to(uploads_dir):
+        raise HTTPException(status_code=400, detail="Invalid upload path.")
+
+    await asyncio.to_thread(dest_path.write_bytes, raw)
+    ffmpeg_bin = _find_ffmpeg()
+    width, height = await asyncio.to_thread(probe_media_dimensions, dest_path, ffmpeg_bin)
+    duration = await asyncio.to_thread(_probe_media_duration, dest_path, ffmpeg_bin) or 0.0
+    display_name = (name or "").strip() or Path(raw_name).stem or vid_id
+
+    video = SecondaryVideo(
+        id=vid_id,
+        name=display_name,
+        filePath=dest_path.as_posix(),
+        mediaUrl=f"/media/uploads/{dest_path.name}",
+        duration=round(float(duration), 3),
+        width=width,
+        height=height,
+    )
+    return {"video": video.model_dump()}
+
+
+@app.delete("/api/media/secondary/{video_id}")
+async def delete_secondary_video_endpoint(video_id: str) -> Dict[str, str]:
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", (video_id or "").strip())
+    if not safe_id or safe_id != video_id:
+        raise HTTPException(status_code=400, detail="Invalid secondary video id.")
+    uploads_dir = (WORKSPACE_DIR / "uploads").resolve()
+    deleted = False
+    if uploads_dir.exists():
+        for candidate in uploads_dir.glob(f"{safe_id}.*"):
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(uploads_dir) and resolved.is_file():
+                resolved.unlink(missing_ok=True)
+                deleted = True
+    return {"status": "deleted" if deleted else "not_found", "id": safe_id}
 
 
 @app.get("/api/tts/voices")

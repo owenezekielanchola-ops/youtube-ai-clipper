@@ -1,5 +1,7 @@
+import html
 import json
 import os
+import re
 import subprocess
 import tempfile
 import uuid
@@ -14,6 +16,39 @@ from services.model_registry import get_stt_models_chain
 MAX_GROQ_AUDIO_BYTES = 18 * 1024 * 1024  # Safe threshold below Groq's 25 MB limit
 CHUNK_SECONDS = 600.0  # 10-minute 24kbps mono MP3 chunks (~1.8 MB each)
 
+_CUE_TAG_RE = re.compile(
+    r"\[(?:music|applause|laughter|laughing|cheering|cheers|silence|inaudible|crosstalk|"
+    r"singing|sound|sfx|noise|bell|beep|bleep|gasps?|sighs?|groans?|clapping|booing|"
+    r"chuckles?|giggles?|snickers?|static|buzz|door|footsteps|_+\s*|[^\]]{1,28}\b(?:music|playing|sfx|applause|laughter)\b[^\]]*)\]",
+    re.IGNORECASE,
+)
+_PAREN_CUE_RE = re.compile(
+    r"\((?:music|applause|laughter|laughing|cheering|cheers|silence|inaudible|singing)\)",
+    re.IGNORECASE,
+)
+
+
+def clean_caption_text(text: str) -> str:
+    """
+    Normalizes caption/transcript strings by unescaping HTML entities and stripping
+    raw YouTube/subtitle artifacts (>>, >>>, [Music], [Applause], musical notes, etc.).
+    """
+    if not text:
+        return ""
+    cleaned = html.unescape(str(text))
+    cleaned = cleaned.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    cleaned = re.sub(r"[♪♫]+", " ", cleaned)
+    cleaned = _CUE_TAG_RE.sub(" ", cleaned)
+    cleaned = _PAREN_CUE_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"(?:^|\s)>{2,}\s*", " ", cleaned)
+    cleaned = re.sub(r"^\s*>\s+", "", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def clean_transcript_word(word: str) -> str:
+    """Cleans a single word-level transcript token, returning '' for pure artifacts."""
+    return clean_caption_text(word)
+
 
 def _is_payload_too_large_error(exc: Exception) -> bool:
     msg = str(exc).lower()
@@ -25,7 +60,7 @@ def _raw_dict_to_words_segments(
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     words: List[Dict[str, Any]] = []
     for w in raw_dict.get("words") or []:
-        word_text = str(w.get("word", "")).strip()
+        word_text = clean_transcript_word(str(w.get("word", "")))
         if not word_text:
             continue
         words.append(
@@ -38,7 +73,7 @@ def _raw_dict_to_words_segments(
 
     segments: List[Dict[str, Any]] = []
     for seg in raw_dict.get("segments") or []:
-        seg_text = str(seg.get("text", "")).strip()
+        seg_text = clean_caption_text(str(seg.get("text", "")))
         if not seg_text:
             continue
         segments.append(
@@ -49,7 +84,7 @@ def _raw_dict_to_words_segments(
             }
         )
 
-    return str(raw_dict.get("text", "")).strip(), words, segments
+    return clean_caption_text(str(raw_dict.get("text", ""))), words, segments
 
 
 def _transcribe_single_bytes_with_fallback(
@@ -423,7 +458,10 @@ def build_captions_from_transcript(
             continue
         if end_time is not None and ws > end_time:
             continue
-        filtered.append(w)
+        cleaned_word = clean_transcript_word(str(w.get("word", "")))
+        if not cleaned_word:
+            continue
+        filtered.append({**w, "word": cleaned_word})
 
     if not filtered:
         return []
@@ -442,24 +480,34 @@ def build_captions_from_transcript(
                 has_pause_after = True
 
         if len(chunk) >= max_words_per_caption or ends_sentence or has_pause_after:
-            captions.append(_chunk_to_caption(chunk))
+            cap_item = _chunk_to_caption(chunk)
+            if cap_item is not None:
+                captions.append(cap_item)
             chunk = []
 
     if chunk:
-        captions.append(_chunk_to_caption(chunk))
+        cap_item = _chunk_to_caption(chunk)
+        if cap_item is not None:
+            captions.append(cap_item)
 
     return captions
 
 
-def _chunk_to_caption(chunk: List[Dict[str, Any]]) -> CaptionItem:
-    word_items = [
-        WordTimestamp(
-            word=str(item["word"]).strip(),
-            start=round(float(item["start"]), 3),
-            end=round(float(item["end"]), 3),
+def _chunk_to_caption(chunk: List[Dict[str, Any]]) -> Optional[CaptionItem]:
+    word_items: List[WordTimestamp] = []
+    for item in chunk:
+        cleaned = clean_transcript_word(str(item.get("word", "")))
+        if not cleaned:
+            continue
+        word_items.append(
+            WordTimestamp(
+                word=cleaned,
+                start=round(float(item["start"]), 3),
+                end=round(float(item["end"]), 3),
+            )
         )
-        for item in chunk
-    ]
+    if not word_items:
+        return None
     return CaptionItem(
         id=f"cap_{uuid.uuid4().hex[:8]}",
         start=word_items[0].start,

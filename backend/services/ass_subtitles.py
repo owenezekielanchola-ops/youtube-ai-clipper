@@ -3,7 +3,9 @@ import re
 from pathlib import Path
 from typing import List, Tuple
 
-from schemas import CaptionItem, ClipItem, DrawingItem, ProjectState
+from schemas import CaptionItem, CaptionStyle, ClipItem, DrawingItem, ProjectState
+from services.canvas_geometry import resolve_canvas_dimensions
+from services.transcription import clean_caption_text, clean_transcript_word
 
 
 NAMED_COLOR_HEX = {
@@ -119,24 +121,39 @@ def _escape_ass_text(text: str) -> str:
     )
 
 
+def wrap_caption_text(text: str, max_words_per_line: int = 4) -> List[str]:
+    """Wraps caption text cleanly to at most `max_words_per_line` words per line."""
+    limit = max(2, min(8, int(max_words_per_line or 4)))
+    raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    wrapped: List[str] = []
+    for raw_line in raw_lines:
+        words = raw_line.split()
+        if not words:
+            continue
+        for idx in range(0, len(words), limit):
+            wrapped.append(" ".join(words[idx : idx + limit]))
+    return wrapped if wrapped else [text.strip()]
+
+
 def _style_tokens_with_highlights(
     text: str,
     highlighted_words: List[str],
     highlight_ass: str,
     primary_ass: str,
     uppercase: bool = False,
+    max_words_per_line: int = 4,
 ) -> str:
-    """Applies ASS highlight colors to matching tokens while preserving line breaks."""
+    """Applies ASS highlight colors to matching tokens while wrapping cleanly within safe zones."""
     hl_set = {
         re.sub(r"[^\w']", "", hw.lower())
         for hw in highlighted_words
         if hw.strip()
     }
     raw = text.upper() if uppercase else text
+    lines = wrap_caption_text(raw, max_words_per_line=max_words_per_line)
     if not hl_set:
-        return _escape_ass_text(raw)
+        return "\\N".join(_escape_ass_text(line) for line in lines)
 
-    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     rendered_lines: List[str] = []
     for line in lines:
         styled_tokens: List[str] = []
@@ -294,6 +311,37 @@ def _build_ass_drawing_events(
     return events
 
 
+def _is_commentary_caption(cap: CaptionItem) -> bool:
+    return getattr(cap, "kind", "speech") == "commentary" or getattr(cap, "captionKind", "subtitle") == "commentary"
+
+
+def _resolve_commentary_pos_tag(
+    cap: CaptionItem,
+    style: CaptionStyle,
+    res_x: int,
+    res_y: int,
+) -> str:
+    speech_is_top = (
+        (style.posY is not None and float(style.posY) < 0.35)
+        or (style.posY is None and style.position == "top")
+    )
+    default_y = 0.84 if speech_is_top else 0.16
+    if cap.posY is not None:
+        raw_y = float(cap.posY)
+    elif cap.position == "top":
+        raw_y = 0.16
+    elif cap.position == "middle":
+        raw_y = 0.50
+    elif cap.position == "bottom":
+        raw_y = 0.84
+    else:
+        raw_y = default_y
+    raw_x = 0.50 if cap.posX is None else float(cap.posX)
+    clamped_x = max(0.08, min(0.92, raw_x))
+    clamped_y = max(0.06, min(0.94, raw_y))
+    return f"{{\\an5\\pos({int(round(clamped_x * res_x))},{int(round(clamped_y * res_y))})}}"
+
+
 def generate_ass_subtitles(
     project_state: ProjectState,
     output_path: Path,
@@ -308,17 +356,17 @@ def generate_ass_subtitles(
     ratio = project_state.workspaceState.targetAspectRatio
     clips = clips_override if clips_override is not None else project_state.tracks.clips
 
+    res_x, res_y = resolve_canvas_dimensions(ratio)
     if ratio == "9:16":
-        res_x, res_y = 1080, 1920
         font_scale = 2.05
     elif ratio == "1:1":
-        res_x, res_y = 1080, 1080
         font_scale = 1.6
     else:
-        res_x, res_y = 1920, 1080
         font_scale = 1.75
 
     scaled_font_size = max(24, int(round(style.fontSize * font_scale)))
+    max_words_per_line = max(2, min(8, int(getattr(style, "maxWordsPerLine", 4) or 4)))
+    margin_x = max(48, int(round(res_x * 0.08)))
     primary_ass = _hex_to_ass_color(style.textColor)
     highlight_ass = _hex_to_ass_color(style.highlightColor)
     dark_text = _is_dark_color(style.textColor)
@@ -349,7 +397,19 @@ def generate_ass_subtitles(
     bold_flag = -1 if (style.isBold or style.preset == "bold_social") else 0
     border_style = 3 if style.preset == "minimal" else 1
     outline_px = 5 if style.preset == "bold_social" else (0 if style.preset == "minimal" else 3)
-    shadow_px = 2 if style.preset in {"bold_social", "karaoke"} else 0
+    shadow_px = 2 if style.preset in {"bold_social", "karaoke", "yellow_highlight"} else 0
+
+    custom_pos_prefix = ""
+    if style.posX is not None or style.posY is not None:
+        raw_px = 0.5 if style.posX is None else float(style.posX)
+        raw_py = (
+            (0.14 if style.position == "top" else (0.5 if style.position == "middle" else 0.85))
+            if style.posY is None
+            else float(style.posY)
+        )
+        clamped_px = max(0.08, min(0.92, raw_px))
+        clamped_py = max(0.06, min(0.94, raw_py))
+        custom_pos_prefix = f"{{\\an5\\pos({int(round(clamped_px * res_x))},{int(round(clamped_py * res_y))})}}"
 
     overlay_style_line = ""
     if overlay_text:
@@ -390,6 +450,15 @@ def generate_ass_subtitles(
     safe_title = re.sub(r"[\r\n]+", " ", project_state.projectName or "Untitled").strip() or "Untitled"
     drawings = project_state.tracks.drawings
     has_drawings = len(drawings) > 0
+    has_commentary = any(_is_commentary_caption(cap) for cap in project_state.tracks.captions)
+    commentary_font_size = max(22, int(round(scaled_font_size * 0.86)))
+    commentary_style_line = (
+        f"\nStyle: Commentary,{safe_font_default},{commentary_font_size},"
+        f"&H00FFFFFF,&H00FFFFFF,&H38000000,&H80000000,"
+        f"-1,0,0,0,100,100,0,0,3,10,0,5,{margin_x},{margin_x},{int(res_y * 0.08)},1"
+        if has_commentary
+        else ""
+    )
     drawing_style_line = (
         "\nStyle: DrawingOverlay,Arial,20,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1"
         if has_drawings
@@ -401,11 +470,13 @@ Title: {safe_title}
 ScriptType: v4.00+
 PlayResX: {res_x}
 PlayResY: {res_y}
+LayoutResX: {res_x}
+LayoutResY: {res_y}
 ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{safe_font_default},{scaled_font_size},{style_primary},{style_secondary},{outline_ass},{back_ass},{bold_flag},0,0,0,100,100,0,0,{border_style},{outline_px},{shadow_px},{alignment},48,48,{margin_v},1{overlay_style_line}{drawing_style_line}
+Style: Default,{safe_font_default},{scaled_font_size},{style_primary},{style_secondary},{outline_ass},{back_ass},{bold_flag},0,0,0,100,100,0,0,{border_style},{outline_px},{shadow_px},{alignment},{margin_x},{margin_x},{margin_v},1{commentary_style_line}{overlay_style_line}{drawing_style_line}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -423,11 +494,47 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if hw.strip()
         }
 
+        cap_clean_text = clean_caption_text(cap.text)
+        if not cap_clean_text:
+            continue
+
+        if _is_commentary_caption(cap):
+            commentary_pos_tag = _resolve_commentary_pos_tag(cap, style, res_x, res_y)
+            commentary_text = _style_tokens_with_highlights(
+                cap_clean_text,
+                cap.highlightedWords,
+                highlight_ass,
+                "&H00FFFFFF",
+                uppercase=False,
+                max_words_per_line=max_words_per_line,
+            )
+            dialogue_lines.append(
+                f"Dialogue: 1,{start_str},{end_str},Commentary,,0,0,0,,{commentary_pos_tag}{commentary_text}"
+            )
+            continue
+
+        cap_pos_prefix = custom_pos_prefix
+        if cap.posX is not None or cap.posY is not None or cap.position is not None:
+            c_px = 0.5 if cap.posX is None else max(0.08, min(0.92, float(cap.posX)))
+            if cap.posY is not None:
+                c_py = max(0.06, min(0.94, float(cap.posY)))
+            elif cap.position == "top":
+                c_py = 0.14
+            elif cap.position == "middle":
+                c_py = 0.5
+            elif cap.position == "bottom":
+                c_py = 0.85
+            else:
+                c_py = (
+                    0.14 if style.position == "top" else (0.5 if style.position == "middle" else 0.85)
+                )
+            cap_pos_prefix = f"{{\\an5\\pos({int(round(c_px * res_x))},{int(round(c_py * res_y))})}}"
+
         if style.preset == "karaoke":
             parts: List[str] = []
             lead_tag = ""
             visible_words = (
-                [w for w in cap.words if w.end > overlap_start and w.start < overlap_end]
+                [w for w in cap.words if w.end > overlap_start and w.start < overlap_end and clean_transcript_word(w.word)]
                 if cap.words
                 else []
             )
@@ -446,14 +553,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                         else min(overlap_end, w.end)
                     )
                     dur_cs = max(8, int(round((max(0.0, w_end - w_start) / clip_speed) * 100)))
-                    word_txt = _escape_ass_text(w.word)
-                    clean_w = re.sub(r"[^\w']", "", w.word.lower())
+                    cleaned_w = clean_transcript_word(w.word)
+                    word_txt = _escape_ass_text(cleaned_w)
+                    clean_w = re.sub(r"[^\w']", "", cleaned_w.lower())
                     if clean_w and clean_w in hl_set:
-                        parts.append(f"{{\\k{dur_cs}\\2c{highlight_ass}}}{word_txt}{{\\2c{style_secondary}}}")
+                        token_str = f"{{\\k{dur_cs}\\2c{highlight_ass}}}{word_txt}{{\\2c{style_secondary}}}"
                     else:
-                        parts.append(f"{{\\k{dur_cs}}}{word_txt}")
+                        token_str = f"{{\\k{dur_cs}}}{word_txt}"
+                    parts.append((token_str))
             else:
-                tokens = cap.text.split()
+                tokens = cap_clean_text.split()
                 if tokens:
                     total_cs = max(len(tokens) * 8, int(round((tl_end - tl_start) * 100)))
                     per_cs = max(8, total_cs // len(tokens))
@@ -464,25 +573,39 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             parts.append(f"{{\\k{per_cs}\\2c{highlight_ass}}}{escaped}{{\\2c{style_secondary}}}")
                         else:
                             parts.append(f"{{\\k{per_cs}}}{escaped}")
-            rendered_text = f"{lead_tag}{' '.join(parts)}" if parts else _escape_ass_text(cap.text)
+            if parts:
+                wrapped_karaoke_lines = [
+                    " ".join(parts[i : i + max_words_per_line])
+                    for i in range(0, len(parts), max_words_per_line)
+                ]
+                rendered_text = f"{lead_tag}{'\\N'.join(wrapped_karaoke_lines)}"
+            else:
+                rendered_text = "\\N".join(
+                    _escape_ass_text(line)
+                    for line in wrap_caption_text(cap_clean_text, max_words_per_line=max_words_per_line)
+                )
         elif style.preset == "bold_social":
             rendered_text = _style_tokens_with_highlights(
-                cap.text,
+                cap_clean_text,
                 cap.highlightedWords,
                 highlight_ass,
                 primary_ass,
                 uppercase=True,
+                max_words_per_line=max_words_per_line,
             )
         else:
             rendered_text = _style_tokens_with_highlights(
-                cap.text,
+                cap_clean_text,
                 cap.highlightedWords,
                 highlight_ass,
                 primary_ass,
                 uppercase=False,
+                max_words_per_line=max_words_per_line,
             )
 
-        dialogue_lines.append(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{rendered_text}")
+        dialogue_lines.append(
+            f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{cap_pos_prefix}{rendered_text}"
+        )
 
     total_dur = max(0.5, max((c.timelineStart + c.duration for c in clips), default=0.5))
     if overlay_text:
@@ -511,9 +634,9 @@ def generate_srt_content(project_state: ProjectState) -> str:
     mapped = _map_captions_to_clips(project_state.tracks.captions, project_state.tracks.clips)
     blocks: List[str] = []
     for idx, (tl_start, tl_end, cap, _, _, _) in enumerate(mapped, start=1):
-        clean_text = re.sub(
-            r"\n{2,}", "\n", cap.text.replace("\r\n", "\n").replace("\r", "\n").strip()
-        )
+        clean_text = clean_caption_text(cap.text)
+        if not clean_text:
+            continue
         blocks.append(
             f"{idx}\n{_format_srt_time(tl_start)} --> {_format_srt_time(tl_end)}\n{clean_text}\n"
         )
@@ -524,9 +647,9 @@ def generate_vtt_content(project_state: ProjectState) -> str:
     mapped = _map_captions_to_clips(project_state.tracks.captions, project_state.tracks.clips)
     lines: List[str] = ["WEBVTT\n"]
     for idx, (tl_start, tl_end, cap, _, _, _) in enumerate(mapped, start=1):
-        clean_text = re.sub(
-            r"\n{2,}", "\n", cap.text.replace("\r\n", "\n").replace("\r", "\n").strip()
-        )
+        clean_text = clean_caption_text(cap.text)
+        if not clean_text:
+            continue
         lines.append(
             f"{idx}\n{_format_vtt_time(tl_start)} --> {_format_vtt_time(tl_end)}\n{clean_text}\n"
         )

@@ -1,7 +1,8 @@
 export type AspectRatio = '16:9' | '9:16' | '1:1';
 export type CaptionPreset = 'karaoke' | 'bold_social' | 'yellow_highlight' | 'minimal';
 export type CaptionPosition = 'top' | 'middle' | 'bottom';
-export type CaptionKind = 'subtitle' | 'intro_hook';
+export type CaptionKind = 'subtitle' | 'intro_hook' | 'commentary';
+export type CaptionLayerKind = 'speech' | 'commentary';
 export type OverlayPosition =
   | 'bottom-left'
   | 'bottom-center'
@@ -31,6 +32,10 @@ export interface CaptionItem {
   text: string;
   isManuallyEdited: boolean;
   captionKind?: CaptionKind;
+  kind?: CaptionLayerKind;
+  position?: CaptionPosition | null;
+  posX?: number | null;
+  posY?: number | null;
   highlightedWords: string[];
   words: WordTimestamp[];
 }
@@ -94,6 +99,7 @@ export interface SfxAsset {
   duration: number;
   tags: string[];
   description?: string;
+  use_case?: string;
 }
 
 export interface SfxClipItem {
@@ -128,8 +134,20 @@ export interface SourceVideo {
   title: string;
   thumbnail: string;
   originalDuration: number;
+  width?: number | null;
+  height?: number | null;
   heatmap: HeatmapPoint[];
   audioPeaks: number[];
+}
+
+export interface SecondaryVideo {
+  id: string;
+  name: string;
+  filePath?: string;
+  mediaUrl: string;
+  duration: number;
+  width?: number | null;
+  height?: number | null;
 }
 
 export interface TimeRange {
@@ -137,11 +155,36 @@ export interface TimeRange {
   end: number;
 }
 
+export type CropFitMode = 'contain' | 'cover';
+
 export interface VideoCropRect {
   x: number;
   y: number;
   w: number;
   h: number;
+  start?: number;
+  end?: number;
+  fitMode?: CropFitMode;
+}
+
+export type SplitScreenMode = 'vertical_stack' | 'vertical' | 'horizontal';
+
+export interface SplitScreenPanel {
+  sourceId: string;
+  cropEnabled: boolean;
+  crop: VideoCropRect;
+  label?: string | null;
+  volume: number;
+}
+
+export interface SplitScreenLayout {
+  enabled: boolean;
+  mode: SplitScreenMode;
+  topRatio: number;
+  topCrop: VideoCropRect;
+  bottomCrop: VideoCropRect;
+  topPanel?: SplitScreenPanel;
+  bottomPanel?: SplitScreenPanel;
   start?: number;
   end?: number;
 }
@@ -155,6 +198,8 @@ export interface WorkspaceState {
   overlayText?: string | null;
   overlayStyle?: OverlayStyle;
   crop?: VideoCropRect | null;
+  timedCrops?: VideoCropRect[];
+  splitScreen?: SplitScreenLayout | null;
 }
 
 export interface TracksState {
@@ -174,6 +219,9 @@ export interface CaptionStyle {
   highlightColor: string;
   position: CaptionPosition;
   isBold: boolean;
+  posX?: number | null;
+  posY?: number | null;
+  maxWordsPerLine?: number;
 }
 
 export interface ProjectState {
@@ -181,6 +229,7 @@ export interface ProjectState {
   projectName: string;
   youtubeUrl: string;
   sourceVideo: SourceVideo;
+  secondaryVideos?: SecondaryVideo[];
   workspaceState: WorkspaceState;
   tracks: TracksState;
   captionStyle: CaptionStyle;
@@ -215,6 +264,43 @@ export interface AiPendingProposal {
   status: 'pending' | 'accepted' | 'dismissed';
 }
 
+export interface CriticRoundSummary {
+  round: number;
+  verdict: 'PASS' | 'FAIL' | 'SKIPPED';
+  score?: number | null;
+  model?: string | null;
+  issues?: Array<{
+    category: string;
+    severity: string;
+    detail: string;
+  }>;
+  patchesApplied?: string[];
+  summary: string;
+}
+
+export interface AiPrecheckReport {
+  passed: boolean;
+  layer1_passed: boolean;
+  layer2_passed?: boolean | null;
+  layer2_skipped: boolean;
+  retries_used: number;
+  patches_applied: string[];
+  issues: Array<{
+    layer?: string;
+    code: string;
+    severity: string;
+    message: string;
+  }>;
+  visionChecked?: boolean;
+  visionSkipReason?: string | null;
+  roundsRun?: number;
+  maxRounds?: number;
+  finalVerdict?: 'PASS' | 'PASS_AFTER_FIX' | 'FALLBACK' | 'SKIPPED';
+  reviewerModel?: string | null;
+  detectedPanelCrops?: Record<string, { x: number; y: number; w: number; h: number }>;
+  roundSummaries?: CriticRoundSummary[];
+}
+
 export interface AiChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -225,6 +311,7 @@ export interface AiChatMessage {
   actions?: AiActionLogItem[];
   generatedAssets?: SfxAsset[];
   pendingProposal?: AiPendingProposal;
+  qaReport?: AiPrecheckReport | null;
 }
 
 export interface HighlightClipInput {
@@ -243,6 +330,9 @@ export interface ChangeCaptionStyleArgs {
   highlight_color?: string;
   position?: CaptionPosition;
   is_bold?: boolean;
+  pos_x?: number | null;
+  pos_y?: number | null;
+  max_words_per_line?: number;
 }
 
 export interface ModelStatus {

@@ -8,7 +8,7 @@ import uuid
 import httpx
 
 from schemas import ProjectState, SfxAsset, ToolCallSchema
-from services.sfx_library import save_uploaded_sfx
+from services.sfx_library import _probe_sfx_duration
 
 TTSAI_BASE_URL = "https://api.tts.ai/v1"
 TTSAI_ORIGIN = "https://api.tts.ai/"
@@ -211,6 +211,32 @@ def synthesize_tts_to_mp3_bytes(
         return audio_resp.content, chosen_model, chosen_voice
 
 
+def _resolve_tts_dir(sfx_dir: Path) -> Path:
+    return (sfx_dir.parent / "tts") if sfx_dir.name == "sfx" else (sfx_dir / "tts")
+
+
+def pick_auto_tts_voice(
+    prompt: str = "",
+    transcript: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Selects a fitting TTS voice ID from CURATED_TTS_VOICES when 'auto' / 'your choice' is requested."""
+    low = (prompt or "").lower()
+    if any(k in low for k in ("british", "uk", "england", "london")):
+        return "bm_george" if any(m in low for m in ("male", "man", "guy", "narrator")) else "bf_emma"
+    if any(k in low for k in ("female", "woman", "girl", "warm", "calm", "story")):
+        return "af_heart" if any(e in low for e in ("expressive", "excited", "hype")) else "af_bella"
+    if any(k in low for k in ("male", "man", "guy", "deep", "bold")):
+        return "am_adam"
+    if any(k in low for k in ("fast", "hype", "short", "action", "gaming", "punchy", "chaotic", "meme")):
+        return "am_michael"
+    # Inspect transcript tone if prompt gives no gender/tone clue
+    if transcript:
+        seg_text = " ".join(str(s.get("text") or "") for s in (transcript.get("segments") or [])[:4]).lower()
+        if any(k in seg_text for k in ("bro", "dude", "yo", "crazy", "insane", "what")):
+            return "am_michael"
+    return DEFAULT_TTS_VOICE
+
+
 def synthesize_tts_to_sfx_asset(
     sfx_dir: Path,
     text: str,
@@ -220,24 +246,39 @@ def synthesize_tts_to_sfx_asset(
     name: Optional[str] = None,
     base_url: str = "http://localhost:8000",
 ) -> SfxAsset:
-    """Synthesizes TTS.ai MP3 audio and stores it as a playable/exportable SFX asset."""
+    """Synthesizes TTS.ai MP3 audio and stores it in the isolated tts/ folder (never in sfx/library.json)."""
+    from urllib.parse import quote
+
     clean_text = _sanitize_tts_text(text, max_chars=4800 if is_ttsai_key_configured() else 480)
+    resolved_voice = (voice or "").strip()
+    if resolved_voice.lower() in {"", "auto", "default", "your choice", "your choice of voice", "any"}:
+        resolved_voice = DEFAULT_TTS_VOICE
     audio_bytes, used_model, used_voice = synthesize_tts_to_mp3_bytes(
-        clean_text, voice=voice, model=model, speed=speed
+        clean_text, voice=resolved_voice, model=model, speed=speed
     )
+    if not audio_bytes:
+        raise ValueError("Synthesized TTS audio is empty.")
+
     snippet = clean_text[:34].rstrip()
     asset_name = (name or "").strip() or (
         f"TTS: {snippet}{'...' if len(clean_text) > 34 else ''}"
     )
+    tts_dir = _resolve_tts_dir(sfx_dir)
+    tts_dir.mkdir(parents=True, exist_ok=True)
     filename = f"tts_{uuid.uuid4().hex[:8]}.mp3"
-    return save_uploaded_sfx(
-        sfx_dir,
-        filename,
-        audio_bytes,
+    target_path = tts_dir / filename
+    target_path.write_bytes(audio_bytes)
+    duration = _probe_sfx_duration(target_path)
+    base = base_url.rstrip("/")
+
+    return SfxAsset(
+        id=f"tts_{uuid.uuid4().hex[:8]}",
         name=asset_name,
+        filename=filename,
+        url=f"{base}/media/tts/{quote(filename)}",
+        duration=duration,
         tags=["voiceover", "tts", used_voice.lower()],
         description=f"TTS.ai ({used_model}/{used_voice}): {clean_text[:140]}",
-        base_url=base_url,
     )
 
 
@@ -301,7 +342,13 @@ def materialize_voiceover_tool_call(
 
     is_opening = tl_start <= 1.25
     also_add_caption = bool(raw_args.get("also_add_caption", True))
-    voice = str(raw_args.get("voice") or "").strip() or None
+    raw_voice = str(raw_args.get("voice") or "").strip()
+    if raw_voice.lower() in {"", "auto", "default", "your choice", "your choice of voice", "any"}:
+        voice: Optional[str] = pick_auto_tts_voice(
+            str(raw_args.get("prompt_hint") or spoken_text)
+        )
+    else:
+        voice = raw_voice
     speed = max(0.7, min(1.5, _safe_float(raw_args.get("speed"), 1.05)))
     volume = max(0.2, min(1.0, _safe_float(raw_args.get("volume"), 0.95)))
 
@@ -334,7 +381,35 @@ def materialize_voiceover_tool_call(
                     },
                 )
             )
-            note = f"generated TTS voiceover '{asset.name}' ({play_dur:.1f}s)"
+            duck_end = round(
+                min(
+                    effective_dur if (effective_dur and effective_dur > 0.2) else (tl_start + play_dur + 0.15),
+                    tl_start + play_dur + 0.15,
+                ),
+                2,
+            )
+            has_overlapping_duck = any(
+                tc.name == "edit_video_audio"
+                and min(duck_end, _safe_float((tc.arguments or {}).get("end"), 0.0))
+                > max(tl_start, _safe_float((tc.arguments or {}).get("start"), 0.0)) + 0.05
+                for tc in existing_tool_calls
+            )
+            if duck_end > tl_start + 0.15 and not has_overlapping_duck:
+                out_calls.append(
+                    ToolCallSchema(
+                        id=f"tc_{uuid.uuid4().hex[:8]}",
+                        name="edit_video_audio",
+                        arguments={
+                            "start": tl_start,
+                            "end": duck_end,
+                            "muted": False,
+                            "volume": 0.25,
+                            "label": "Duck for voiceover hook",
+                        },
+                        reason="Duck original video audio under voiceover hook",
+                    )
+                )
+            note = f"generated TTS voiceover '{asset.name}' ({play_dur:.1f}s, voice={voice})"
         except Exception as exc:
             note = f"TTS audio skipped ({exc})"
     else:

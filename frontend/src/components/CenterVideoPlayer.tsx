@@ -20,6 +20,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { DEFAULT_OVERLAY_STYLE, useEditorStore } from '../store/useEditorStore';
+import { computePanelCropStyles, resolveCanvasDimensions } from '../utils/canvasGeometry';
 import type {
   AudioEditItem,
   ClipItem,
@@ -316,15 +317,22 @@ export const CenterVideoPlayer: React.FC = () => {
   const setDrawStrokeWidth = useEditorStore((s) => s.setDrawStrokeWidth);
   const isCropMode = useEditorStore((s) => s.isCropMode);
   const setIsCropMode = useEditorStore((s) => s.setIsCropMode);
+  const editingSplitPanel = useEditorStore((s) => s.editingSplitPanel);
+  const setEditingSplitPanel = useEditorStore((s) => s.setEditingSplitPanel);
   const set_video_crop = useEditorStore((s) => s.set_video_crop);
   const reset_video_crop = useEditorStore((s) => s.reset_video_crop);
+  const update_split_panel = useEditorStore((s) => s.update_split_panel);
   const selectedDrawingId = useEditorStore((s) => s.selectedDrawingId);
   const add_drawing = useEditorStore((s) => s.add_drawing);
   const add_zoom_effect = useEditorStore((s) => s.add_zoom_effect);
+  const change_caption_style = useEditorStore((s) => s.change_caption_style);
   const ingestYoutubeUrl = useEditorStore((s) => s.ingestYoutubeUrl);
   const isIngesting = useEditorStore((s) => s.isIngesting);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const bottomVideoRef = useRef<HTMLVideoElement | null>(null);
+  const topAuxVideoRef = useRef<HTMLVideoElement | null>(null);
+  const previewBoxRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const cropContainerRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -334,10 +342,30 @@ export const CenterVideoPlayer: React.FC = () => {
   const isMutedRef = useRef(isMuted);
   const [draftPoints, setDraftPoints] = useState<DrawingPoint[] | null>(null);
   const [draftCrop, setDraftCrop] = useState<VideoCropRect | null>(null);
+  const [dragCaptionPos, setDragCaptionPos] = useState<{ x: number; y: number } | null>(null);
+  const [previewDims, setPreviewDims] = useState<{ w: number; h: number }>({ w: 640, h: 360 });
   const [naturalDims, setNaturalDims] = useState<{ w: number; h: number }>({
     w: 16,
     h: 9,
   });
+  const [secondaryDimsMap, setSecondaryDimsMap] = useState<
+    Record<string, { w: number; h: number }>
+  >({});
+
+  useEffect(() => {
+    const el = previewBoxRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateDims = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setPreviewDims({ w: rect.width, h: rect.height });
+      }
+    };
+    updateDims();
+    const ro = new ResizeObserver(updateDims);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const stopAllSfx = () => {
     for (const audio of sfxAudiosRef.current.values()) {
@@ -377,7 +405,13 @@ export const CenterVideoPlayer: React.FC = () => {
     if (!v) return;
     v.muted = effectiveVideoMuted;
     v.volume = Math.min(1, Math.max(0, activeAudioState.gain));
-  }, [effectiveVideoMuted, activeAudioState.gain]);
+  }, [
+    effectiveVideoMuted,
+    activeAudioState.gain,
+    isCropMode,
+    project.workspaceState.splitScreen?.enabled,
+    project.sourceVideo.videoUrl,
+  ]);
   const totalDuration = useMemo(
     () => clips.reduce((acc, c) => acc + c.duration, 0),
     [clips],
@@ -390,15 +424,53 @@ export const CenterVideoPlayer: React.FC = () => {
 
   const currentSourceTime = activeMapping?.sourceTime ?? 0;
 
-  // Sync <video> time when paused, scrubbed externally, or toggling crop view
+  // Sync <video> time and playbackRate when paused, scrubbed externally, or toggling crop view
   useEffect(() => {
+    const activeSpeed = activeMapping
+      ? Math.max(0.25, Math.min(4.0, activeMapping.clip.speed ?? 1))
+      : 1.0;
+    const syncRate = (el: HTMLVideoElement | null, targetRate: number) => {
+      if (!el) return;
+      if (Math.abs(el.playbackRate - targetRate) > 0.01) {
+        el.playbackRate = targetRate;
+      }
+    };
+    if (!isPlaying) {
+      syncRate(videoRef.current, activeSpeed);
+      syncRate(topAuxVideoRef.current, activeSpeed);
+      syncRate(bottomVideoRef.current, activeSpeed);
+    } else if (activeSpeed === 1.0) {
+      syncRate(videoRef.current, 1.0);
+      syncRate(topAuxVideoRef.current, 1.0);
+      syncRate(bottomVideoRef.current, 1.0);
+    }
+
     if (isPlaying) return;
     const video = videoRef.current;
     if (!video || !activeMapping) return;
     if (Math.abs(video.currentTime - activeMapping.sourceTime) > 0.08) {
       video.currentTime = activeMapping.sourceTime;
     }
-  }, [activeMapping, isPlaying, isCropMode]);
+    const ss = project.workspaceState.splitScreen;
+    const topSrcId = ss?.topPanel?.sourceId ?? 'primary';
+    const botSrcId = ss?.bottomPanel?.sourceId ?? 'primary';
+    const syncAux = (el: HTMLVideoElement | null, srcId: string) => {
+      if (!el) return;
+      if (srcId === 'primary') {
+        if (Math.abs(el.currentTime - activeMapping.sourceTime) > 0.08) {
+          el.currentTime = activeMapping.sourceTime;
+        }
+      } else {
+        const dur = Number.isFinite(el.duration) && el.duration > 0.2 ? el.duration : 10;
+        const target = playhead % dur;
+        if (Math.abs(el.currentTime - target) > 0.12) {
+          el.currentTime = target;
+        }
+      }
+    };
+    syncAux(topAuxVideoRef.current, topSrcId);
+    syncAux(bottomVideoRef.current, botSrcId);
+  }, [activeMapping, isPlaying, isCropMode, editingSplitPanel, playhead, project.workspaceState.splitScreen]);
 
   // Play / Pause control + Virtual Playback Controller across edited EDL clips
   useEffect(() => {
@@ -407,21 +479,52 @@ export const CenterVideoPlayer: React.FC = () => {
 
     if (!isPlaying || clips.length === 0) {
       video.pause();
+      topAuxVideoRef.current?.pause();
+      bottomVideoRef.current?.pause();
       stopAllSfx();
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       return;
     }
+
+    const getEffectiveSfxDuration = (sc: { name: string; url: string; duration: number }) => {
+      const urlLow = (sc.url || '').toLowerCase();
+      const nameLow = (sc.name || '').toLowerCase();
+      const isTts =
+        urlLow.includes('/media/tts/') ||
+        urlLow.includes('/tts_') ||
+        nameLow.startsWith('tts:') ||
+        nameLow.includes('intro hook tts') ||
+        nameLow.includes('voiceover');
+      if (isTts) return Math.max(0.15, sc.duration);
+      let cap = 1.5;
+      if (/(whoosh|whip|snap|swish|pop|ding|glitch|click|tick|transition|synth)/i.test(nameLow)) {
+        cap = 1.2;
+      } else if (/(laugh|laughter|chuckle|giggle|applause|cheer)/i.test(nameLow)) {
+        cap = 2.0;
+      }
+      return Math.max(0.15, Math.min(sc.duration, cap));
+    };
 
     const syncSfxAtTime = (headPos: number) => {
       const curSfx = useEditorStore.getState().project.tracks.sfx ?? [];
       const activeIds = new Set<string>();
       const muted = isMutedRef.current;
       for (const sc of curSfx) {
-        if (headPos >= sc.start && headPos < sc.start + sc.duration - 0.03) {
+        const effDur = getEffectiveSfxDuration(sc);
+        if (headPos >= sc.start && headPos < sc.start + effDur - 0.03) {
           activeIds.add(sc.id);
           const trimStart = Math.max(0, sc.trimStart ?? 0);
           const offset = trimStart + Math.max(0, headPos - sc.start);
-          const targetVol = muted ? 0 : Math.min(1, Math.max(0, sc.volume));
+          const urlLow = (sc.url || '').toLowerCase();
+          const nameLow = (sc.name || '').toLowerCase();
+          const isTts =
+            urlLow.includes('/media/tts/') ||
+            urlLow.includes('/tts_') ||
+            nameLow.includes('voiceover') ||
+            nameLow.includes('tts');
+          const remaining = sc.start + effDur - headPos;
+          const fadeScale = !isTts && effDur > 0.25 && remaining < 0.18 ? Math.max(0, remaining / 0.18) : 1;
+          const targetVol = muted ? 0 : Math.min(1, Math.max(0, sc.volume * fadeScale));
           let audio = sfxAudiosRef.current.get(sc.id);
           if (!audio) {
             audio = new Audio(sc.url);
@@ -442,9 +545,10 @@ export const CenterVideoPlayer: React.FC = () => {
                   const liveHead = store.project.workspaceState.playheadPosition;
                   const liveSc =
                     (store.project.tracks.sfx ?? []).find((item) => item.id === sc.id) ?? sc;
+                  const liveEffDur = getEffectiveSfxDuration(liveSc);
                   if (
                     liveHead < liveSc.start ||
-                    liveHead >= liveSc.start + liveSc.duration - 0.03
+                    liveHead >= liveSc.start + liveEffDur - 0.03
                   ) {
                     pendingAudio.pause();
                     sfxAudiosRef.current.delete(sc.id);
@@ -508,6 +612,36 @@ export const CenterVideoPlayer: React.FC = () => {
     video.play().catch(() => {
       setIsPlaying(false);
     });
+    const syncAuxPlay = (auxEl: HTMLVideoElement | null, srcId: string, vol: number) => {
+      if (!auxEl) return;
+      auxEl.playbackRate = video.playbackRate;
+      if (srcId === 'primary') {
+        auxEl.muted = true;
+        if (Math.abs(auxEl.currentTime - video.currentTime) > 0.12) {
+          auxEl.currentTime = video.currentTime;
+        }
+      } else {
+        auxEl.muted = isMutedRef.current || vol <= 0.01;
+        auxEl.volume = Math.min(1, Math.max(0, vol));
+        const dur = Number.isFinite(auxEl.duration) && auxEl.duration > 0.2 ? auxEl.duration : 10;
+        const target = initHead % dur;
+        if (Math.abs(auxEl.currentTime - target) > 0.15) {
+          auxEl.currentTime = target;
+        }
+      }
+      auxEl.play().catch(() => {});
+    };
+    const initSplit = useEditorStore.getState().project.workspaceState.splitScreen;
+    syncAuxPlay(
+      topAuxVideoRef.current,
+      initSplit?.topPanel?.sourceId ?? 'primary',
+      initSplit?.topPanel?.volume ?? 0,
+    );
+    syncAuxPlay(
+      bottomVideoRef.current,
+      initSplit?.bottomPanel?.sourceId ?? 'primary',
+      initSplit?.bottomPanel?.volume ?? 0,
+    );
 
     const tick = () => {
       const v = videoRef.current;
@@ -519,6 +653,42 @@ export const CenterVideoPlayer: React.FC = () => {
         rafRef.current = requestAnimationFrame(tick);
         return;
       }
+
+      const curSplit = storeState.project.workspaceState.splitScreen;
+      const curHeadNow = storeState.project.workspaceState.playheadPosition;
+      const syncAuxTick = (auxEl: HTMLVideoElement | null, srcId: string, vol: number) => {
+        if (!auxEl) return;
+        if (Math.abs(auxEl.playbackRate - v.playbackRate) > 0.01) {
+          auxEl.playbackRate = v.playbackRate;
+        }
+        if (auxEl.paused && !v.paused) {
+          auxEl.play().catch(() => {});
+        }
+        if (srcId === 'primary') {
+          auxEl.muted = true;
+          if (!auxEl.seeking && Math.abs(auxEl.currentTime - v.currentTime) > 0.15) {
+            auxEl.currentTime = v.currentTime;
+          }
+        } else {
+          auxEl.muted = isMutedRef.current || vol <= 0.01;
+          auxEl.volume = Math.min(1, Math.max(0, vol));
+          const dur = Number.isFinite(auxEl.duration) && auxEl.duration > 0.2 ? auxEl.duration : 10;
+          const target = curHeadNow % dur;
+          if (!auxEl.seeking && Math.abs(auxEl.currentTime - target) > 0.25) {
+            auxEl.currentTime = target;
+          }
+        }
+      };
+      syncAuxTick(
+        topAuxVideoRef.current,
+        curSplit?.topPanel?.sourceId ?? 'primary',
+        curSplit?.topPanel?.volume ?? 0,
+      );
+      syncAuxTick(
+        bottomVideoRef.current,
+        curSplit?.bottomPanel?.sourceId ?? 'primary',
+        curSplit?.bottomPanel?.volume ?? 0,
+      );
 
       const curClips = storeState.project.tracks.clips;
       const curHead = storeState.project.workspaceState.playheadPosition;
@@ -553,7 +723,10 @@ export const CenterVideoPlayer: React.FC = () => {
         // Reached end of current virtual clip -> jump seamlessly to next clip or stop
         const nextClip = curClips[index + 1];
         if (nextClip) {
-          v.playbackRate = Math.max(0.25, Math.min(4.0, nextClip.speed ?? 1));
+          const nextSpeed = Math.max(0.25, Math.min(4.0, nextClip.speed ?? 1));
+          v.playbackRate = nextSpeed;
+          if (topAuxVideoRef.current) topAuxVideoRef.current.playbackRate = nextSpeed;
+          if (bottomVideoRef.current) bottomVideoRef.current.playbackRate = nextSpeed;
           v.currentTime = nextClip.sourceStart;
           if (v.paused) v.play().catch(() => {});
           lastTickPlayheadRef.current = nextClip.timelineStart;
@@ -562,6 +735,9 @@ export const CenterVideoPlayer: React.FC = () => {
           syncSfxAtTime(nextClip.timelineStart);
         } else {
           v.pause();
+          v.playbackRate = 1.0;
+          if (topAuxVideoRef.current) topAuxVideoRef.current.playbackRate = 1.0;
+          if (bottomVideoRef.current) bottomVideoRef.current.playbackRate = 1.0;
           stopAllSfx();
           const finalDur = curClips.reduce((acc, c) => acc + c.duration, 0);
           lastTickPlayheadRef.current = finalDur;
@@ -592,13 +768,24 @@ export const CenterVideoPlayer: React.FC = () => {
     };
   }, [isPlaying, isCropMode, project.sourceVideo.videoUrl, clips.length === 0]);
 
-  // Active caption at current source time (preferring TTS-ready intro_hook over regular subtitles)
-  const activeCaption = useMemo(() => {
+  // Active speech & commentary captions at current source time (rendered in separate non-overlapping lanes)
+  const { activeSpeechCaption, activeCommentaryCaption } = useMemo(() => {
     const matches = project.tracks.captions.filter(
       (c) => currentSourceTime >= c.start && currentSourceTime <= c.end,
     );
-    return matches.find((c) => c.captionKind === 'intro_hook') ?? matches[0] ?? null;
+    const isCommentary = (c: (typeof matches)[number]) =>
+      c.kind === 'commentary' || c.captionKind === 'commentary';
+    const speechMatches = matches.filter((c) => !isCommentary(c));
+    const commentaryMatches = matches.filter(isCommentary);
+    return {
+      activeSpeechCaption:
+        speechMatches.find((c) => c.captionKind === 'intro_hook') ??
+        speechMatches[0] ??
+        null,
+      activeCommentaryCaption: commentaryMatches[0] ?? null,
+    };
   }, [project.tracks.captions, currentSourceTime]);
+  const activeCaption = activeSpeechCaption;
 
   const overlayText = project.workspaceState.overlayText?.trim() || '';
   const overlayStyle = project.workspaceState.overlayStyle ?? DEFAULT_OVERLAY_STYLE;
@@ -616,7 +803,8 @@ export const CenterVideoPlayer: React.FC = () => {
       (savedCrop.x > 0.005 ||
         savedCrop.y > 0.005 ||
         savedCrop.w < 0.99 ||
-        savedCrop.h < 0.99),
+        savedCrop.h < 0.99 ||
+        savedCrop.fitMode === 'cover'),
   );
   const isTimedCrop = Boolean(
     hasActiveCrop &&
@@ -627,25 +815,173 @@ export const CenterVideoPlayer: React.FC = () => {
   const isCropActiveAtPlayhead =
     !isTimedCrop ||
     (playhead >= (savedCrop.start ?? 0) && playhead <= (savedCrop.end ?? totalDuration));
-  const playbackCrop: VideoCropRect =
-    hasActiveCrop && isCropActiveAtPlayhead
+
+  const activeTimedCropItem = useMemo(() => {
+    const list = project.workspaceState.timedCrops ?? [];
+    for (let i = list.length - 1; i >= 0; i--) {
+      const tc = list[i];
+      if (
+        tc.start != null &&
+        tc.end != null &&
+        tc.end > tc.start &&
+        playhead >= tc.start &&
+        playhead <= tc.end
+      ) {
+        return tc;
+      }
+    }
+    return null;
+  }, [project.workspaceState.timedCrops, playhead]);
+
+  const playbackCrop: VideoCropRect = activeTimedCropItem
+    ? activeTimedCropItem
+    : hasActiveCrop && isCropActiveAtPlayhead
       ? savedCrop
-      : { x: 0, y: 0, w: 1, h: 1 };
+      : { x: 0, y: 0, w: 1, h: 1, fitMode: 'contain' };
   const activeCrop = draftCrop ?? savedCrop;
+
+  const splitScreen = project.workspaceState.splitScreen;
+  const isSplitActive = Boolean(
+    splitScreen?.enabled &&
+      (splitScreen.start == null ||
+        splitScreen.end == null ||
+        (playhead >= splitScreen.start && playhead <= splitScreen.end)),
+  );
+  const splitTopRatio = Math.max(0.15, Math.min(0.85, splitScreen?.topRatio ?? 0.5));
 
   const targetAspectNum =
     targetRatio === '9:16' ? 9 / 16 : targetRatio === '1:1' ? 1 : 16 / 9;
-  const natAspect = naturalDims.w / Math.max(1, naturalDims.h);
-  const computeFitPct = (contentAspect: number) => {
-    if (contentAspect >= targetAspectNum) {
-      return { wPct: 100, hPct: (targetAspectNum / contentAspect) * 100 };
+  const effNatW =
+    naturalDims.w > 16 ? naturalDims.w : (project.sourceVideo.width ?? naturalDims.w);
+  const effNatH =
+    naturalDims.h > 9 ? naturalDims.h : (project.sourceVideo.height ?? naturalDims.h);
+  const natAspect = effNatW / Math.max(1, effNatH);
+  const computeFitPct = (
+    contentAspect: number,
+    containerAspect = targetAspectNum,
+    fitMode: 'contain' | 'cover' = 'contain',
+  ) => {
+    if (fitMode === 'cover') {
+      if (contentAspect >= containerAspect) {
+        return { wPct: (contentAspect / containerAspect) * 100, hPct: 100 };
+      }
+      return { wPct: 100, hPct: (containerAspect / contentAspect) * 100 };
     }
-    return { wPct: (contentAspect / targetAspectNum) * 100, hPct: 100 };
+    if (contentAspect >= containerAspect) {
+      return { wPct: 100, hPct: (containerAspect / contentAspect) * 100 };
+    }
+    return { wPct: (contentAspect / containerAspect) * 100, hPct: 100 };
   };
-  const uncropFit = computeFitPct(natAspect);
-  const croppedAspect =
-    natAspect * (Math.max(0.1, playbackCrop.w) / Math.max(0.1, playbackCrop.h));
-  const croppedFit = computeFitPct(croppedAspect);
+  const uncropFit = computeFitPct(natAspect, targetAspectNum, 'contain');
+  const clampedPlaybackCrop: VideoCropRect = {
+    x: Math.max(0, Math.min(0.95, playbackCrop.x)),
+    y: Math.max(0, Math.min(0.95, playbackCrop.y)),
+    w: Math.max(0.05, Math.min(1 - Math.max(0, Math.min(0.95, playbackCrop.x)), playbackCrop.w)),
+    h: Math.max(0.05, Math.min(1 - Math.max(0, Math.min(0.95, playbackCrop.y)), playbackCrop.h)),
+    fitMode:
+      playbackCrop.fitMode === 'cover'
+        ? 'cover'
+        : playbackCrop.fitMode === 'contain'
+          ? 'contain'
+          : targetRatio === '9:16' && hasActiveCrop && isCropActiveAtPlayhead
+            ? 'cover'
+            : 'contain',
+  };
+  const singlePanelCropStyles = computePanelCropStyles(
+    clampedPlaybackCrop,
+    natAspect,
+    targetAspectNum,
+  );
+  const splitTopPanel = splitScreen?.topPanel ?? {
+    sourceId: 'primary',
+    cropEnabled: Boolean(splitScreen?.topCrop),
+    crop: splitScreen?.topCrop ?? { x: 0, y: 0, w: 1, h: 0.5, fitMode: 'cover' },
+    volume: 1.0,
+  };
+  const splitBottomPanel = splitScreen?.bottomPanel ?? {
+    sourceId: 'primary',
+    cropEnabled: Boolean(splitScreen?.bottomCrop),
+    crop: splitScreen?.bottomCrop ?? { x: 0, y: 0.5, w: 1, h: 0.5, fitMode: 'cover' },
+    volume: 1.0,
+  };
+  const secondaryVideos = project.secondaryVideos ?? [];
+  const resolvePanelSource = (sourceId: string) => {
+    if (sourceId === 'primary') {
+      return {
+        url: project.sourceVideo.videoUrl,
+        aspect: natAspect,
+        isPrimary: true,
+        duration: totalDuration,
+      };
+    }
+    const sec = secondaryVideos.find((v) => v.id === sourceId);
+    if (!sec) {
+      return {
+        url: project.sourceVideo.videoUrl,
+        aspect: natAspect,
+        isPrimary: true,
+        duration: totalDuration,
+      };
+    }
+    const dims = secondaryDimsMap[sec.id] ?? {
+      w: sec.width ?? 16,
+      h: sec.height ?? 9,
+    };
+    return {
+      url: sec.mediaUrl,
+      aspect: Math.max(1, dims.w) / Math.max(1, dims.h),
+      isPrimary: false,
+      duration: sec.duration > 0.2 ? sec.duration : 10,
+    };
+  };
+  const topSourceInfo = resolvePanelSource(splitTopPanel.sourceId);
+  const bottomSourceInfo = resolvePanelSource(splitBottomPanel.sourceId);
+  const splitIsHoriz = splitScreen?.mode === 'horizontal';
+
+  const splitTopCrop: VideoCropRect = splitTopPanel.cropEnabled
+    ? splitTopPanel.crop
+    : { x: 0, y: 0, w: 1, h: 1, fitMode: splitTopPanel.crop?.fitMode ?? 'contain' };
+  const splitBottomCrop: VideoCropRect = splitBottomPanel.cropEnabled
+    ? splitBottomPanel.crop
+    : { x: 0, y: 0, w: 1, h: 1, fitMode: splitBottomPanel.crop?.fitMode ?? 'contain' };
+
+  const splitTopPanelAspect = splitIsHoriz
+    ? targetAspectNum * splitTopRatio
+    : targetAspectNum / splitTopRatio;
+  const splitBottomPanelAspect = splitIsHoriz
+    ? targetAspectNum * Math.max(0.15, 1 - splitTopRatio)
+    : targetAspectNum / Math.max(0.15, 1 - splitTopRatio);
+
+  const splitTopCropStyles = computePanelCropStyles(
+    splitTopCrop,
+    topSourceInfo.aspect,
+    splitTopPanelAspect,
+  );
+  const splitBottomCropStyles = computePanelCropStyles(
+    splitBottomCrop,
+    bottomSourceInfo.aspect,
+    splitBottomPanelAspect,
+  );
+
+  const editingPanelObj =
+    editingSplitPanel === 'top'
+      ? splitTopPanel
+      : editingSplitPanel === 'bottom'
+        ? splitBottomPanel
+        : null;
+  const editingPanelSource =
+    editingSplitPanel === 'top'
+      ? topSourceInfo
+      : editingSplitPanel === 'bottom'
+        ? bottomSourceInfo
+        : null;
+  const editingPanelUncropFit = editingPanelSource
+    ? computeFitPct(editingPanelSource.aspect, targetAspectNum, 'contain')
+    : uncropFit;
+  const editingPanelSavedCrop: VideoCropRect = editingPanelObj
+    ? editingPanelObj.crop
+    : { x: 0, y: 0, w: 1, h: 1, fitMode: 'cover' };
+  const activeEditingPanelCrop = draftCrop ?? editingPanelSavedCrop;
 
   type CropHandleMode = 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'w' | 'e';
 
@@ -659,7 +995,7 @@ export const CenterVideoPlayer: React.FC = () => {
 
     const startClientX = e.clientX;
     const startClientY = e.clientY;
-    const orig = { ...savedCrop };
+    const orig = editingSplitPanel ? { ...editingPanelSavedCrop } : { ...savedCrop };
     let latest: VideoCropRect = { ...orig };
     const minSize = 0.1;
 
@@ -700,7 +1036,8 @@ export const CenterVideoPlayer: React.FC = () => {
         y: Number(y.toFixed(4)),
         w: Number(w.toFixed(4)),
         h: Number(h.toFixed(4)),
-        ...(orig.start != null && orig.end != null
+        ...(orig.fitMode ? { fitMode: orig.fitMode } : {}),
+        ...(!editingSplitPanel && orig.start != null && orig.end != null
           ? { start: orig.start, end: orig.end }
           : {}),
       };
@@ -711,7 +1048,14 @@ export const CenterVideoPlayer: React.FC = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
       setDraftCrop(null);
-      set_video_crop(latest);
+      if (editingSplitPanel) {
+        update_split_panel(editingSplitPanel, {
+          cropEnabled: true,
+          crop: { ...latest, fitMode: latest.fitMode ?? 'cover' },
+        });
+      } else {
+        set_video_crop(latest);
+      }
     };
 
     window.addEventListener('mousemove', onMove);
@@ -775,6 +1119,32 @@ export const CenterVideoPlayer: React.FC = () => {
           };
 
   const style = project.captionStyle;
+  const maxWordsPerLine = Math.max(2, Math.min(8, style.maxWordsPerLine ?? 4));
+  const canvasDims = resolveCanvasDimensions(targetRatio);
+  const assFontScale =
+    targetRatio === '9:16' ? 2.05 : targetRatio === '1:1' ? 1.6 : 1.75;
+  const assFontSize = Math.max(24, Math.round(style.fontSize * assFontScale));
+  const previewCaptionFontPx = Math.max(
+    11,
+    Math.round((assFontSize / canvasDims.height) * Math.max(180, previewDims.h)),
+  );
+
+  const effectiveCaptionPos = dragCaptionPos
+    ? dragCaptionPos
+    : style.posX != null || style.posY != null
+      ? {
+          x: Math.max(0.08, Math.min(0.92, style.posX ?? 0.5)),
+          y: Math.max(
+            0.06,
+            Math.min(
+              0.94,
+              style.posY ??
+                (style.position === 'top' ? 0.14 : style.position === 'middle' ? 0.5 : 0.85),
+            ),
+          ),
+        }
+      : null;
+
   const posClass =
     style.position === 'top'
       ? 'top-[8%]'
@@ -783,6 +1153,85 @@ export const CenterVideoPlayer: React.FC = () => {
         : overlayText && overlayIsBottom
           ? 'bottom-[12%]'
           : 'bottom-[9%]';
+
+  const commentaryPos = useMemo(() => {
+    if (!activeCommentaryCaption) return { x: 0.5, y: 0.16 };
+    const speechIsTop = effectiveCaptionPos
+      ? effectiveCaptionPos.y < 0.35
+      : style.position === 'top';
+    const defaultY = speechIsTop ? 0.84 : 0.16;
+    const rawY =
+      activeCommentaryCaption.posY != null
+        ? activeCommentaryCaption.posY
+        : activeCommentaryCaption.position === 'top'
+          ? 0.16
+          : activeCommentaryCaption.position === 'middle'
+            ? 0.5
+            : activeCommentaryCaption.position === 'bottom'
+              ? 0.84
+              : defaultY;
+    const rawX = activeCommentaryCaption.posX ?? 0.5;
+    return {
+      x: Math.max(0.08, Math.min(0.92, rawX)),
+      y: Math.max(0.06, Math.min(0.94, rawY)),
+    };
+  }, [activeCommentaryCaption, effectiveCaptionPos, style.position]);
+
+  const startCaptionDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activeDrawTool || isCropMode) return;
+    const box = previewBoxRef.current;
+    if (!box) return;
+    const rect = box.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    e.stopPropagation();
+    e.preventDefault();
+    const targetEl = e.currentTarget;
+    targetEl.setPointerCapture(e.pointerId);
+
+    const clampPoint = (cx: number, cy: number) => ({
+      x: Math.max(0.08, Math.min(0.92, Number(((cx - rect.left) / rect.width).toFixed(4)))),
+      y: Math.max(0.06, Math.min(0.94, Number(((cy - rect.top) / rect.height).toFixed(4)))),
+    });
+
+    const initial = clampPoint(e.clientX, e.clientY);
+    setDragCaptionPos(initial);
+
+    const onMove = (ev: PointerEvent) => {
+      setDragCaptionPos(clampPoint(ev.clientX, ev.clientY));
+    };
+
+    const finishDrag = (ev: PointerEvent) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+      if (targetEl.hasPointerCapture(ev.pointerId)) {
+        targetEl.releasePointerCapture(ev.pointerId);
+      }
+      const finalPos = clampPoint(ev.clientX, ev.clientY);
+      setDragCaptionPos(null);
+      change_caption_style({ pos_x: finalPos.x, pos_y: finalPos.y });
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+  };
+
+  const cleanCaptionText = (raw: string): string =>
+    (raw || '')
+      .replace(/&gt;/gi, '>')
+      .replace(/&lt;/gi, '<')
+      .replace(/&amp;/gi, '&')
+      .replace(/&#39;/gi, "'")
+      .replace(/&quot;/gi, '"')
+      .replace(/[♪♫]+/g, ' ')
+      .replace(/\[(?:music|applause|laughter|laughing|cheering|cheers|silence|inaudible|crosstalk|singing|sound|sfx|noise|bell|beep|bleep|gasps?|sighs?|groans?|clapping|booing|_+\s*|[^\]]{1,28}\b(?:music|playing|sfx|applause|laughter)\b[^\]]*)\]/gi, ' ')
+      .replace(/\((?:music|applause|laughter|laughing|cheering|cheers|silence|inaudible|singing)\)/gi, ' ')
+      .replace(/(?:^|\s)>{2,}\s*/g, ' ')
+      .replace(/^\s*>\s+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
 
   const renderCaptionContent = () => {
     if (!activeCaption) return null;
@@ -796,43 +1245,90 @@ export const CenterVideoPlayer: React.FC = () => {
 
     const normTextColor = normalizeHexColor(style.textColor, '#FFFFFF');
     const normHighlightColor = normalizeHexColor(style.highlightColor, '#FACC15');
+    const assToPreviewScale = previewCaptionFontPx / Math.max(1, assFontSize);
+    const stdStrokePx = Math.max(
+      1,
+      Math.min(4, Number((3 * assToPreviewScale * 2).toFixed(2))),
+    );
+    const boldStrokePx = Math.max(
+      1.5,
+      Math.min(6, Number((5 * assToPreviewScale * 2).toFixed(2))),
+    );
+    const boldShadowY = Math.max(
+      1,
+      Math.min(3.5, Number((2.5 * assToPreviewScale).toFixed(2))),
+    );
+    const boldShadowBlur = Math.max(
+      2,
+      Math.min(6, Number((4 * assToPreviewScale).toFixed(2))),
+    );
     const getWordShadow = (colorHex: string) =>
       isDarkHexColor(colorHex)
         ? '0 1px 0 rgba(255,255,255,0.95), 0 -1px 0 rgba(255,255,255,0.95), 1px 0 0 rgba(255,255,255,0.95), -1px 0 0 rgba(255,255,255,0.95), 0 2px 6px rgba(255,255,255,0.75)'
         : '0 2px 6px rgba(0,0,0,0.95)';
 
-    if (style.preset === 'karaoke' && activeCaption.words.length > 0) {
+    const cleanedWords = activeCaption.words
+      .map((w) => ({ ...w, word: cleanCaptionText(w.word) }))
+      .filter((w) => w.word.length > 0);
+
+    if (style.preset === 'karaoke' && cleanedWords.length > 0) {
+      const wordChunks: Array<typeof cleanedWords> = [];
+      for (let i = 0; i < cleanedWords.length; i += maxWordsPerLine) {
+        wordChunks.push(cleanedWords.slice(i, i + maxWordsPerLine));
+      }
       return (
-        <span className="inline-flex flex-wrap justify-center gap-x-1.5 gap-y-0.5 leading-tight">
-          {activeCaption.words.map((w, idx) => {
-            const clean = cleanWord(w.word);
-            const isManualHl = clean !== '' && hlSet.has(clean);
-            const isActiveWord =
-              currentSourceTime >= w.start && currentSourceTime <= w.end + 0.1;
-            const wordColor =
-              isActiveWord || isManualHl ? normHighlightColor : normTextColor;
-            return (
-              <span
-                key={`${activeCaption.id}_kw_${idx}`}
-                style={{
-                  color: wordColor,
-                  transform: isActiveWord ? 'scale(1.08)' : 'scale(1)',
-                  textShadow: getWordShadow(wordColor),
-                }}
-                className="inline-block transition-transform duration-75"
-              >
-                {w.word}
-              </span>
-            );
-          })}
+        <span className="inline-flex flex-col items-center gap-y-0.5 leading-tight">
+          {wordChunks.map((chunk, chunkIdx) => (
+            <span
+              key={`${activeCaption.id}_kline_${chunkIdx}`}
+              className="inline-flex flex-wrap justify-center gap-x-1.5"
+            >
+              {chunk.map((w, idx) => {
+                const clean = cleanWord(w.word);
+                const isManualHl = clean !== '' && hlSet.has(clean);
+                const isActiveWord =
+                  currentSourceTime >= w.start && currentSourceTime <= w.end + 0.1;
+                const wordColor =
+                  isActiveWord || isManualHl ? normHighlightColor : normTextColor;
+                const strokeCol = isDarkHexColor(wordColor) ? '#FFFFFF' : '#000000';
+                return (
+                  <span
+                    key={`${activeCaption.id}_kw_${chunkIdx}_${idx}`}
+                    style={{
+                      color: wordColor,
+                      WebkitTextFillColor: wordColor,
+                      WebkitTextStroke: `${stdStrokePx}px ${strokeCol}`,
+                      paintOrder: 'stroke fill',
+                      transform: isActiveWord ? 'scale(1.08)' : 'scale(1)',
+                      textShadow: getWordShadow(wordColor),
+                    }}
+                    className="inline-block transition-transform duration-75"
+                  >
+                    {w.word}
+                  </span>
+                );
+              })}
+            </span>
+          ))}
         </span>
       );
     }
 
-    const lines = activeCaption.text
+    const rawLines = cleanCaptionText(activeCaption.text)
       .replace(/\r\n/g, '\n')
       .replace(/\r/g, '\n')
       .split('\n');
+    const lines: string[] = [];
+    for (const rawLine of rawLines) {
+      const tokens = rawLine.trim().split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) continue;
+      for (let i = 0; i < tokens.length; i += maxWordsPerLine) {
+        lines.push(tokens.slice(i, i + maxWordsPerLine).join(' '));
+      }
+    }
+    if (lines.length === 0 && activeCaption.text.trim()) {
+      lines.push(activeCaption.text.trim());
+    }
 
     const renderHighlightedLines = (
       getExtraStyle?: (wordColor: string) => React.CSSProperties,
@@ -870,9 +1366,16 @@ export const CenterVideoPlayer: React.FC = () => {
     if (style.preset === 'yellow_highlight' || style.preset === 'karaoke') {
       return (
         <span className="leading-tight">
-          {renderHighlightedLines((wordColor) => ({
-            textShadow: getWordShadow(wordColor),
-          }))}
+          {renderHighlightedLines((wordColor) => {
+            const dark = isDarkHexColor(wordColor);
+            const strokeCol = dark ? '#FFFFFF' : '#000000';
+            return {
+              WebkitTextFillColor: wordColor,
+              WebkitTextStroke: `${stdStrokePx}px ${strokeCol}`,
+              paintOrder: 'stroke fill',
+              textShadow: getWordShadow(wordColor),
+            };
+          })}
         </span>
       );
     }
@@ -883,9 +1386,14 @@ export const CenterVideoPlayer: React.FC = () => {
           {renderHighlightedLines((wordColor) => {
             const dark = isDarkHexColor(wordColor);
             const strokeCol = dark ? '#FFFFFF' : '#000000';
+            const shadowCol = dark
+              ? 'rgba(255,255,255,0.85)'
+              : 'rgba(0,0,0,0.85)';
             return {
-              WebkitTextStroke: `1.5px ${strokeCol}`,
-              textShadow: `0 3px 0 ${strokeCol}, -2px -2px 0 ${strokeCol}, 2px -2px 0 ${strokeCol}, -2px 2px 0 ${strokeCol}, 2px 2px 0 ${strokeCol}`,
+              WebkitTextStroke: `${boldStrokePx}px ${strokeCol}`,
+              paintOrder: 'stroke fill',
+              WebkitTextFillColor: wordColor,
+              textShadow: `0 ${boldShadowY}px ${boldShadowBlur}px ${shadowCol}`,
             };
           })}
         </span>
@@ -1082,30 +1590,43 @@ export const CenterVideoPlayer: React.FC = () => {
         style={{ containerType: 'size' }}
       >
         <div
+          ref={previewBoxRef}
           style={previewBoxStyle}
           className="relative bg-[#0b0d12] rounded-xl overflow-hidden border border-[#272f40] shadow-2xl flex items-center justify-center"
         >
           {project.sourceVideo.videoUrl ? (
-            isCropMode ? (
+            isCropMode || editingSplitPanel ? (
               <>
                 <div
                   ref={cropContainerRef}
-                  style={{ width: `${uncropFit.wPct}%`, height: `${uncropFit.hPct}%` }}
+                  style={{
+                    width: `${(editingSplitPanel ? editingPanelUncropFit : uncropFit).wPct}%`,
+                    height: `${(editingSplitPanel ? editingPanelUncropFit : uncropFit).hPct}%`,
+                  }}
                   className="relative overflow-hidden select-none"
                 >
                   <video
                     ref={videoRef}
-                    src={project.sourceVideo.videoUrl}
+                    src={editingSplitPanel && editingPanelSource ? editingPanelSource.url : project.sourceVideo.videoUrl}
                     muted={effectiveVideoMuted}
                     playsInline
                     preload="metadata"
                     onLoadedMetadata={(e) => {
                       const v = e.currentTarget;
                       if (v.videoWidth > 0 && v.videoHeight > 0) {
-                        setNaturalDims({ w: v.videoWidth, h: v.videoHeight });
+                        if (!editingSplitPanel || editingPanelSource?.isPrimary) {
+                          setNaturalDims({ w: v.videoWidth, h: v.videoHeight });
+                        } else if (editingPanelObj) {
+                          setSecondaryDimsMap((prev) => ({
+                            ...prev,
+                            [editingPanelObj.sourceId]: { w: v.videoWidth, h: v.videoHeight },
+                          }));
+                        }
                       }
-                      if (Math.abs(v.currentTime - currentSourceTime) > 0.08) {
-                        v.currentTime = currentSourceTime;
+                      if (!editingSplitPanel || editingPanelSource?.isPrimary) {
+                        if (Math.abs(v.currentTime - currentSourceTime) > 0.08) {
+                          v.currentTime = currentSourceTime;
+                        }
                       }
                     }}
                     className="w-full h-full object-fill"
@@ -1114,10 +1635,10 @@ export const CenterVideoPlayer: React.FC = () => {
                   <div
                     onMouseDown={(e) => startCropDrag(e, 'move')}
                     style={{
-                      left: `${activeCrop.x * 100}%`,
-                      top: `${activeCrop.y * 100}%`,
-                      width: `${activeCrop.w * 100}%`,
-                      height: `${activeCrop.h * 100}%`,
+                      left: `${(editingSplitPanel ? activeEditingPanelCrop : activeCrop).x * 100}%`,
+                      top: `${(editingSplitPanel ? activeEditingPanelCrop : activeCrop).y * 100}%`,
+                      width: `${(editingSplitPanel ? activeEditingPanelCrop : activeCrop).w * 100}%`,
+                      height: `${(editingSplitPanel ? activeEditingPanelCrop : activeCrop).h * 100}%`,
                     }}
                     className="absolute border-2 border-amber-400 shadow-[0_0_0_9999px_rgba(0,0,0,0.62)] cursor-move z-20"
                   >
@@ -1127,7 +1648,6 @@ export const CenterVideoPlayer: React.FC = () => {
                         <div key={idx} className="border border-white/25" />
                       ))}
                     </div>
-                    {/* Corner & edge resize handles inset inside border so overflow-hidden never clips at 100% bounds */}
                     <div
                       onMouseDown={(e) => startCropDrag(e, 'nw')}
                       className="absolute top-0 left-0 w-3.5 h-3.5 bg-amber-400 border border-zinc-950 rounded-sm cursor-nwse-resize"
@@ -1164,37 +1684,172 @@ export const CenterVideoPlayer: React.FC = () => {
                 </div>
                 {/* Crop Floating Controls positioned outside crop frame */}
                 <div className="absolute bottom-2.5 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 bg-[#151922]/95 border border-[#272f40] rounded-xl px-3 py-1.5 text-xs shadow-xl">
+                  {editingSplitPanel && (
+                    <span className="text-cyan-300 font-semibold capitalize">
+                      {editingSplitPanel} Panel:
+                    </span>
+                  )}
                   <span className="font-mono text-slate-300 tabular-nums">
-                    {Math.round(activeCrop.w * 100)}% × {Math.round(activeCrop.h * 100)}%
+                    {Math.round((editingSplitPanel ? activeEditingPanelCrop : activeCrop).w * 100)}% ×{' '}
+                    {Math.round((editingSplitPanel ? activeEditingPanelCrop : activeCrop).h * 100)}%
                   </span>
                   <button
                     type="button"
-                    onClick={() => reset_video_crop()}
+                    onClick={() => {
+                      if (editingSplitPanel) {
+                        update_split_panel(editingSplitPanel, {
+                          cropEnabled: false,
+                          crop: { x: 0, y: 0, w: 1, h: 1, fitMode: 'contain' },
+                        });
+                      } else {
+                        reset_video_crop();
+                      }
+                    }}
                     className="px-2 py-0.5 rounded-md bg-[#1c212d] hover:bg-[#242b3b] border border-[#272f40] text-slate-200 cursor-pointer"
                   >
-                    Reset
+                    {editingSplitPanel ? 'Crop OFF' : 'Reset'}
                   </button>
                   <button
                     type="button"
-                    onClick={() => setIsCropMode(false)}
+                    onClick={() => {
+                      if (editingSplitPanel) {
+                        setEditingSplitPanel(null);
+                      } else {
+                        setIsCropMode(false);
+                      }
+                    }}
                     className="px-2.5 py-0.5 rounded-md bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold cursor-pointer"
                   >
                     Done
                   </button>
                 </div>
               </>
+            ) : isSplitActive ? (
+              <div
+                style={{
+                  transform: `scale(${activeZoom.scale})`,
+                  transformOrigin: `${activeZoom.focusX * 100}% ${activeZoom.focusY * 100}%`,
+                }}
+                className={`w-full h-full flex ${splitIsHoriz ? 'flex-row' : 'flex-col'} transition-transform duration-75 will-change-transform`}
+              >
+                {!topSourceInfo.isPrimary && !bottomSourceInfo.isPrimary && (
+                  <video
+                    ref={videoRef}
+                    src={project.sourceVideo.videoUrl}
+                    muted={effectiveVideoMuted}
+                    playsInline
+                    preload="metadata"
+                    className="hidden"
+                  />
+                )}
+                <div
+                  style={
+                    splitIsHoriz
+                      ? { width: `${splitTopRatio * 100}%`, height: '100%' }
+                      : { height: `${splitTopRatio * 100}%`, width: '100%' }
+                  }
+                  className="relative overflow-hidden"
+                >
+                  <div style={splitTopCropStyles.viewportStyle}>
+                    <video
+                      ref={topSourceInfo.isPrimary ? videoRef : topAuxVideoRef}
+                      src={topSourceInfo.url}
+                      loop={!topSourceInfo.isPrimary}
+                      muted={
+                        topSourceInfo.isPrimary
+                          ? effectiveVideoMuted
+                          : isMuted || splitTopPanel.volume <= 0.01
+                      }
+                      playsInline
+                      preload="metadata"
+                      onLoadedMetadata={(e) => {
+                        const v = e.currentTarget;
+                        if (v.videoWidth > 0 && v.videoHeight > 0) {
+                          if (topSourceInfo.isPrimary) {
+                            setNaturalDims({ w: v.videoWidth, h: v.videoHeight });
+                          } else {
+                            setSecondaryDimsMap((prev) => ({
+                              ...prev,
+                              [splitTopPanel.sourceId]: { w: v.videoWidth, h: v.videoHeight },
+                            }));
+                          }
+                        }
+                        if (topSourceInfo.isPrimary && Math.abs(v.currentTime - currentSourceTime) > 0.08) {
+                          v.currentTime = currentSourceTime;
+                        }
+                      }}
+                      onSeeked={(e) => {
+                        if (topSourceInfo.isPrimary) {
+                          const v = e.currentTarget;
+                          v.muted = effectiveVideoMuted;
+                          v.volume = Math.min(1, Math.max(0, activeAudioState.gain));
+                        }
+                      }}
+                      onClick={() => {
+                        if (!activeDrawTool && clips.length > 0) setIsPlaying(!isPlaying);
+                      }}
+                      style={splitTopCropStyles.videoStyle}
+                      className="cursor-pointer"
+                    />
+                  </div>
+                </div>
+                <div
+                  style={
+                    splitIsHoriz
+                      ? { width: `${(1 - splitTopRatio) * 100}%`, height: '100%' }
+                      : { height: `${(1 - splitTopRatio) * 100}%`, width: '100%' }
+                  }
+                  className="relative overflow-hidden"
+                >
+                  <div style={splitBottomCropStyles.viewportStyle}>
+                    <video
+                      ref={!topSourceInfo.isPrimary && bottomSourceInfo.isPrimary ? videoRef : bottomVideoRef}
+                      src={bottomSourceInfo.url}
+                      loop={!bottomSourceInfo.isPrimary}
+                      muted={
+                        bottomSourceInfo.isPrimary
+                          ? (topSourceInfo.isPrimary ? true : effectiveVideoMuted)
+                          : isMuted || splitBottomPanel.volume <= 0.01
+                      }
+                      playsInline
+                      preload="metadata"
+                      onLoadedMetadata={(e) => {
+                        const v = e.currentTarget;
+                        if (v.videoWidth > 0 && v.videoHeight > 0 && !bottomSourceInfo.isPrimary) {
+                          setSecondaryDimsMap((prev) => ({
+                            ...prev,
+                            [splitBottomPanel.sourceId]: { w: v.videoWidth, h: v.videoHeight },
+                          }));
+                        }
+                        if (bottomSourceInfo.isPrimary && Math.abs(v.currentTime - currentSourceTime) > 0.08) {
+                          v.currentTime = currentSourceTime;
+                        }
+                      }}
+                      onSeeked={(e) => {
+                        if (!topSourceInfo.isPrimary && bottomSourceInfo.isPrimary) {
+                          const v = e.currentTarget;
+                          v.muted = effectiveVideoMuted;
+                          v.volume = Math.min(1, Math.max(0, activeAudioState.gain));
+                        }
+                      }}
+                      onClick={() => {
+                        if (!activeDrawTool && clips.length > 0) setIsPlaying(!isPlaying);
+                      }}
+                      style={splitBottomCropStyles.videoStyle}
+                      className="cursor-pointer"
+                    />
+                  </div>
+                </div>
+              </div>
             ) : (
               <div
                 style={{
                   transform: `scale(${activeZoom.scale})`,
                   transformOrigin: `${activeZoom.focusX * 100}% ${activeZoom.focusY * 100}%`,
                 }}
-                className="w-full h-full flex items-center justify-center transition-transform duration-75 will-change-transform"
+                className="relative w-full h-full overflow-hidden transition-transform duration-75 will-change-transform"
               >
-                <div
-                  style={{ width: `${croppedFit.wPct}%`, height: `${croppedFit.hPct}%` }}
-                  className="relative overflow-hidden"
-                >
+                <div style={singlePanelCropStyles.viewportStyle}>
                   <video
                     ref={videoRef}
                     src={project.sourceVideo.videoUrl}
@@ -1210,18 +1865,16 @@ export const CenterVideoPlayer: React.FC = () => {
                         v.currentTime = currentSourceTime;
                       }
                     }}
+                    onSeeked={(e) => {
+                      const v = e.currentTarget;
+                      v.muted = effectiveVideoMuted;
+                      v.volume = Math.min(1, Math.max(0, activeAudioState.gain));
+                    }}
                     onClick={() => {
                       if (!activeDrawTool && clips.length > 0) setIsPlaying(!isPlaying);
                     }}
-                    style={{
-                      width: `${100 / playbackCrop.w}%`,
-                      height: `${100 / playbackCrop.h}%`,
-                      left: `${-(playbackCrop.x / playbackCrop.w) * 100}%`,
-                      top: `${-(playbackCrop.y / playbackCrop.h) * 100}%`,
-                      maxWidth: 'none',
-                      maxHeight: 'none',
-                    }}
-                    className="absolute object-fill cursor-pointer"
+                    style={singlePanelCropStyles.videoStyle}
+                    className="cursor-pointer"
                   />
                 </div>
               </div>
@@ -1271,8 +1924,8 @@ export const CenterVideoPlayer: React.FC = () => {
 
           {/* Interactive SVG Drawing Overlay Layer (hidden while editing crop handles) */}
           {!isCropMode && (() => {
-            const vbW = targetRatio === '9:16' ? 900 : targetRatio === '1:1' ? 1000 : 1600;
-            const vbH = targetRatio === '9:16' ? 1600 : targetRatio === '1:1' ? 1000 : 900;
+            const vbW = canvasDims.width;
+            const vbH = canvasDims.height;
             return (
               <svg
                 ref={svgRef}
@@ -1397,13 +2050,49 @@ export const CenterVideoPlayer: React.FC = () => {
             </div>
           )}
 
-          {/* 60fps Real-Time CSS Caption Overlay */}
+          {/* 60fps Real-Time CSS Commentary Caption Overlay (non-overlapping top/bottom lane) */}
+          {!isCropMode && activeCommentaryCaption && (
+            <div
+              className="absolute z-20 flex justify-center text-center px-2 pointer-events-none select-none"
+              style={{
+                left: `${commentaryPos.x * 100}%`,
+                top: `${commentaryPos.y * 100}%`,
+                transform: 'translate(-50%, -50%)',
+                maxWidth: '84%',
+                fontFamily: style.fontFamily,
+                fontSize: `${Math.max(11, Math.round(previewCaptionFontPx * 0.86))}px`,
+                fontWeight: 800,
+              }}
+            >
+              <span className="px-3.5 py-1.5 rounded-xl bg-black/75 backdrop-blur-sm border border-white/15 text-white leading-tight shadow-lg">
+                {activeCommentaryCaption.text}
+              </span>
+            </div>
+          )}
+
+          {/* 60fps Real-Time CSS Caption Overlay (draggable when draw mode is inactive) */}
           {!isCropMode && activeCaption && (
             <div
-              className={`absolute left-4 right-4 ${posClass} flex justify-center text-center pointer-events-none px-2`}
+              onPointerDown={startCaptionDrag}
+              title={activeDrawTool ? undefined : 'Drag to reposition captions'}
+              className={`absolute z-20 flex justify-center text-center px-2 ${
+                effectiveCaptionPos ? '' : `left-[8%] right-[8%] ${posClass}`
+              } ${
+                activeDrawTool
+                  ? 'pointer-events-none'
+                  : 'pointer-events-auto cursor-grab active:cursor-grabbing select-none touch-none'
+              }`}
               style={{
+                ...(effectiveCaptionPos
+                  ? {
+                      left: `${effectiveCaptionPos.x * 100}%`,
+                      top: `${effectiveCaptionPos.y * 100}%`,
+                      transform: 'translate(-50%, -50%)',
+                      maxWidth: '84%',
+                    }
+                  : {}),
                 fontFamily: style.fontFamily,
-                fontSize: `${Math.max(14, Math.round(style.fontSize * 0.72))}px`,
+                fontSize: `${previewCaptionFontPx}px`,
                 fontWeight: style.isBold || style.preset === 'bold_social' ? 800 : 500,
               }}
             >

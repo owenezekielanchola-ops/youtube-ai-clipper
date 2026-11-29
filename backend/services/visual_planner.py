@@ -14,8 +14,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from google import genai
 from google.genai import types
 
-from schemas import ProjectState, SfxAsset, ToolCallSchema, VideoCropRect
+from schemas import DrawingPoint, ProjectState, SfxAsset, ToolCallSchema, VideoCropRect
 from services.ai_racer import race_ai_candidates
+from services.canvas_geometry import (
+    is_overlapping_split_crops,
+    is_overlapping_split_layout,
+    normalize_vision_box,
+    project_source_points_to_canvas,
+)
 from services.model_registry import (
     get_gemini_models_chain,
     get_nvidia_vision_models_chain,
@@ -26,7 +32,7 @@ from services.nvidia_client import (
     call_nvidia_chat,
     is_nvidia_configured,
 )
-from services.sfx_library import find_best_matching_sfx
+from services.sfx_library import build_live_sfx_catalog, find_best_matching_sfx
 from services.youtube_ingest import _find_ffmpeg
 
 _KEYFRAME_CACHE: Dict[str, Tuple[float, List[Tuple[float, bytes]], float]] = {}
@@ -125,6 +131,66 @@ VISUAL_PLANNER_PHRASES = (
 )
 
 
+def is_visual_commentary_caption_request(prompt: str) -> bool:
+    """
+    Broadly detects prompts asking for visual/action commentary captions, reaction text,
+    roasting what someone is doing, or narrating on-screen actions in text form.
+    """
+    low = f" {(prompt or '').lower().strip()} "
+    if not low.strip():
+        return False
+
+    has_delete_only = bool(
+        re.search(r"\b(remove|delete|clear)\b.{0,25}\b(captions?|subtitles?|commentary|text)\b", low)
+        and not re.search(r"\b(add|write|create|generate|put|describe|roast|react|narrate|comment)\b", low)
+    )
+    if has_delete_only:
+        return False
+
+    explicit_commentary = bool(
+        re.search(
+            r"\b(?:commentary\s+(?:captions?|subtitles?|text)|visual\s+commentary|action\s+captions?|"
+            r"reaction\s+text|roast\s+(?:what|him|her|them)|narrate\s+(?:the\s+)?action)\b",
+            low,
+        )
+    )
+    if explicit_commentary:
+        return True
+
+    has_text_surface = bool(
+        re.search(
+            r"\b(?:captions?|subtitles?|commentary|reaction\s+text|on[\s-]?screen\s+text|pop[\s-]?up\s+text|roast|narrat\w*)\b",
+            low,
+        )
+    )
+    has_visual_action_cue = bool(
+        re.search(
+            r"\b(?:what(?:'s|s|\s+is|\s+are)?\s+(?:he|she|they|it|someone|this\s+guy|that\s+guy|the\s+\w+|happening)|"
+            r"doing|actions?|moves?|movements?|reactions?|reacting|silent|on[\s-]?screen|"
+            r"in\s+the\s+(?:clip|video|frame|scene)|describe\s+(?:what|the\s+action|every)|visual(?:ly)?)\b",
+            low,
+        )
+    )
+    return has_text_surface and has_visual_action_cue
+
+
+def _timeline_to_source_time(tl_time: float, project_state: Optional[ProjectState]) -> float:
+    """Converts timeline seconds (TL) into source video seconds using active clips."""
+    t = max(0.0, float(tl_time))
+    if project_state is None or not project_state.tracks.clips:
+        return round(t, 3)
+    clips = project_state.tracks.clips
+    for idx, clip in enumerate(clips):
+        is_last = idx == len(clips) - 1
+        end_bound = clip.timelineStart + clip.duration
+        if (t >= clip.timelineStart - 0.01) and (t <= end_bound + 0.01 if is_last else t < end_bound):
+            speed = max(0.25, min(4.0, float(getattr(clip, "speed", 1.0) or 1.0)))
+            offset = max(0.0, min(clip.duration, t - clip.timelineStart))
+            return round(clip.sourceStart + offset * speed, 3)
+    last = clips[-1]
+    return round(last.sourceEnd, 3)
+
+
 def should_use_visual_planner(prompt: str, project_state: Optional[ProjectState] = None) -> bool:
     """
     Checks whether the user's timeline edit prompt asks about visual subjects,
@@ -133,6 +199,8 @@ def should_use_visual_planner(prompt: str, project_state: Optional[ProjectState]
     """
     if project_state is not None and not project_state.tracks.clips:
         return False
+    if is_visual_commentary_caption_request(prompt):
+        return True
     lowered = f" {prompt.lower().strip()} "
     if re.search(r"\b(remove|delete|clear|trim|shorten)\b.{0,35}\b(sfx|sound\s+effects?|audio\s+effects?)\b", lowered):
         also_visual_or_add = any(
@@ -142,6 +210,13 @@ def should_use_visual_planner(prompt: str, project_state: Optional[ProjectState]
         if not also_visual_or_add:
             return False
     if any(phrase in lowered for phrase in VISUAL_PLANNER_PHRASES):
+        return True
+    if re.search(
+        r"\b(split[\s-]?screen|crop\s+both|combine\s+and\s+crop|crop\s+(?:the\s+)?(?:top|bottom)|"
+        r"(?:on|in)\s+(?:the\s+)?top\b.*\b(?:on|in)\s+(?:the\s+)?bottom|"
+        r"(?:on|in)\s+(?:the\s+)?bottom\b.*\b(?:on|in)\s+(?:the\s+)?top)\b",
+        lowered,
+    ):
         return True
     # "draw/circle/arrow/zoom/crop" combined with spatial prepositions targeting a visual noun
     if re.search(
@@ -176,7 +251,7 @@ def _build_proxy_scale_filter(
     When high_res is True (Deep Think mode), uses 720px frames for sharper small-subject recognition.
     """
     if not include_aspect_pad:
-        max_dim = 720 if high_res else 480
+        max_dim = 960 if high_res else 854
         return (
             f"scale={max_dim}:{max_dim}:force_original_aspect_ratio=decrease:"
             "force_divisible_by=2:flags=fast_bilinear,"
@@ -335,7 +410,7 @@ def _extract_timeline_keyframes(
         "-frames:v",
         str(max_frames),
         "-q:v",
-        "6",
+        "4",
         (frames_dir / "f_%03d.jpg").as_posix(),
     ]
     res = subprocess.run(
@@ -353,6 +428,41 @@ def _extract_timeline_keyframes(
         ts = round(min(total_tl_dur, (i + 0.5) / fps), 2)
         out.append((ts, fp.read_bytes()))
     return out
+
+
+def _extract_secondary_video_keyframes(
+    video_path: Path, work_dir: Path, tag: str, max_frames: int = 4
+) -> List[Tuple[float, bytes]]:
+    if not video_path.is_file():
+        return []
+    ffmpeg_bin = _find_ffmpeg()
+    frames_dir = work_dir / f"sec_frames_{re.sub(r'[^a-zA-Z0-9_-]', '', tag)}"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg_bin,
+        "-nostdin",
+        "-y",
+        "-i",
+        video_path.as_posix(),
+        "-vf",
+        "scale=480:-2:flags=bicubic,fps=1",
+        "-frames:v",
+        str(max_frames),
+        "-q:v",
+        "6",
+        (frames_dir / "sf_%03d.jpg").as_posix(),
+    ]
+    res = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+    if res.returncode != 0:
+        return []
+    files = sorted(frames_dir.glob("sf_*.jpg"))
+    return [(float(i), fp.read_bytes()) for i, fp in enumerate(files)]
 
 
 def _strip_json_dict(raw_text: str) -> Dict[str, Any]:
@@ -382,25 +492,49 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
     plan: Dict[str, Any] = {
         "scene_summary": str(raw.get("scene_summary") or "Analyzed active timeline video.")[:500],
         "subjects": [],
+        "panel_crops": {},
         "detected_moments": [],
         "planned_steps": [],
         "recommended_sfx_moods": [],
     }
 
+    raw_pc = raw.get("panel_crops")
+    if isinstance(raw_pc, dict):
+        for pkey in ("top", "bottom"):
+            pbox = raw_pc.get(pkey)
+            if isinstance(pbox, dict):
+                norm_pc = normalize_vision_box(pbox.get("box") if isinstance(pbox.get("box"), (dict, list, tuple)) else pbox)
+                if norm_pc is not None:
+                    plan["panel_crops"][pkey] = {
+                        "x": norm_pc["x"],
+                        "y": norm_pc["y"],
+                        "w": norm_pc["w"],
+                        "h": norm_pc["h"],
+                        "label": str(pbox.get("label") or "")[:80],
+                    }
+
     for sub in raw.get("subjects") or []:
         if not isinstance(sub, dict):
             continue
+        raw_sub_box = sub.get("box") if sub.get("box") is not None else sub.get("box_2d")
+        norm_sub_box = normalize_vision_box(raw_sub_box)
+        default_fx = (
+            round(norm_sub_box["x"] + norm_sub_box["w"] * 0.5, 3)
+            if norm_sub_box is not None
+            else 0.5
+        )
+        default_fy = (
+            round(norm_sub_box["y"] + norm_sub_box["h"] * 0.5, 3)
+            if norm_sub_box is not None
+            else 0.5
+        )
         sub_entry: Dict[str, Any] = {
             "label": str(sub.get("label") or "subject")[:80],
-            "focus_x": _clamp(sub.get("focus_x"), 0.0, 1.0, 0.5),
-            "focus_y": _clamp(sub.get("focus_y"), 0.0, 1.0, 0.5),
+            "focus_x": _clamp(sub.get("focus_x"), 0.0, 1.0, default_fx),
+            "focus_y": _clamp(sub.get("focus_y"), 0.0, 1.0, default_fy),
         }
-        if isinstance(sub.get("box"), dict):
-            bx = _clamp(sub["box"].get("x"), 0.0, 0.9, 0.0)
-            by = _clamp(sub["box"].get("y"), 0.0, 0.9, 0.0)
-            bw = _clamp(sub["box"].get("w"), 0.1, 1.0 - bx, 1.0 - bx)
-            bh = _clamp(sub["box"].get("h"), 0.1, 1.0 - by, 1.0 - by)
-            sub_entry["box"] = {"x": bx, "y": by, "w": bw, "h": bh}
+        if norm_sub_box is not None:
+            sub_entry["box"] = norm_sub_box
         plan["subjects"].append(sub_entry)
 
     valid_mtypes = {"hook", "funny", "reaction", "action", "buildup", "punchline", "highlight"}
@@ -423,6 +557,7 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
         )
 
     allowed_actions = {
+        "add_caption",
         "add_zoom_effect",
         "delete_zoom_effect",
         "add_drawing",
@@ -433,6 +568,9 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
         "delete_audio_edit",
         "set_clip_speed",
         "set_video_crop",
+        "set_split_screen",
+        "update_split_panel",
+        "set_timed_crops",
         "change_caption_style",
         "change_video_format",
     }
@@ -443,7 +581,30 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
         if action not in allowed_actions:
             continue
         params = dict(step.get("params") or {})
-        if action == "add_zoom_effect":
+        if action == "add_caption":
+            cap_text = " ".join(str(params.get("text") or "").strip().split())[:120]
+            if not cap_text:
+                continue
+            cs = _clamp(params.get("start"), 0.0, max(0.0, max_t - 0.3), 0.0)
+            ce = min(max_t, max(cs + 0.4, _clamp(params.get("end"), 0.0, max_t, min(max_t, cs + 2.2))))
+            raw_kind = str(params.get("kind") or "commentary").strip().lower()
+            if raw_kind not in {"commentary", "intro_hook", "subtitle", "speech"}:
+                raw_kind = "commentary"
+            cap_params: Dict[str, Any] = {
+                "start": cs,
+                "end": ce,
+                "text": cap_text,
+                "kind": raw_kind,
+            }
+            pos_val = str(params.get("position") or "").strip().lower()
+            if pos_val in {"top", "middle", "bottom"}:
+                cap_params["position"] = pos_val
+            if params.get("pos_x") is not None:
+                cap_params["pos_x"] = _clamp(params.get("pos_x"), 0.08, 0.92, 0.5)
+            if params.get("pos_y") is not None:
+                cap_params["pos_y"] = _clamp(params.get("pos_y"), 0.06, 0.94, 0.16)
+            params = cap_params
+        elif action == "add_zoom_effect":
             zs = _clamp(params.get("start"), 0.0, max(0.0, max_t - 0.3), 0.0)
             ze = min(max_t, max(zs + 0.3, _clamp(params.get("end"), 0.0, max_t, min(max_t, zs + 2.2))))
             kind = str(params.get("kind") or "punch_in")
@@ -494,7 +655,7 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
                 "opacity": _clamp(params.get("opacity"), 0.1, 1.0, 1.0),
             }
         elif action == "add_sfx_clip":
-            asset_id_val = str(params.get("asset_id") or "").strip()
+            asset_id_val = str(params.get("asset_id") or params.get("sfx_id") or "").strip()
             params = {
                 "start": _clamp(params.get("start"), 0.0, max_t, 0.0),
                 "sfx_name": str(params.get("sfx_name") or params.get("mood") or "sfx")[:60],
@@ -543,18 +704,128 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
                 continue
             params = {"audio_edit_id": aid}
         elif action == "set_video_crop":
-            cx = _clamp(params.get("x"), 0.0, 0.9, 0.0)
-            cy = _clamp(params.get("y"), 0.0, 0.9, 0.0)
-            cw = _clamp(params.get("w"), 0.1, 1.0 - cx, 1.0 - cx)
-            ch = _clamp(params.get("h"), 0.1, 1.0 - cy, 1.0 - cy)
+            norm_vc = normalize_vision_box(params.get("box") if isinstance(params.get("box"), (dict, list, tuple)) else params)
+            if norm_vc is not None:
+                cx, cy, cw, ch = norm_vc["x"], norm_vc["y"], norm_vc["w"], norm_vc["h"]
+            else:
+                cx = _clamp(params.get("x"), 0.0, 0.95, 0.0)
+                cy = _clamp(params.get("y"), 0.0, 0.95, 0.0)
+                cw = _clamp(params.get("w"), 0.05, 1.0 - cx, 1.0 - cx)
+                ch = _clamp(params.get("h"), 0.05, 1.0 - cy, 1.0 - cy)
             raw_start = params.get("start")
             raw_end = params.get("end")
-            params = {"x": cx, "y": cy, "w": cw, "h": ch}
+            fit_mode = "cover" if str(params.get("fit_mode") or params.get("fitMode") or "").lower() == "cover" else "contain"
+            params = {"x": cx, "y": cy, "w": cw, "h": ch, "fit_mode": fit_mode}
             if raw_start is not None or raw_end is not None:
                 cs = _clamp(raw_start, 0.0, max(0.0, max_t - 0.3), 0.0)
                 ce = min(max_t, max(cs + 0.3, _clamp(raw_end, 0.0, max_t, min(max_t, cs + 3.5))))
                 params["start"] = cs
                 params["end"] = ce
+        elif action == "set_split_screen":
+            def _norm_pane_crop(raw_c: Any, def_y: float) -> Dict[str, Any]:
+                rc = raw_c if isinstance(raw_c, dict) else {}
+                norm_c = normalize_vision_box(rc.get("box") if isinstance(rc.get("box"), (dict, list, tuple)) else rc)
+                if norm_c is not None:
+                    px, py, pw, ph = norm_c["x"], norm_c["y"], norm_c["w"], norm_c["h"]
+                else:
+                    px = _clamp(rc.get("x"), 0.0, 0.95, 0.0)
+                    py = _clamp(rc.get("y"), 0.0, 0.95, def_y)
+                    pw = _clamp(rc.get("w"), 0.05, 1.0 - px, 1.0 - px)
+                    ph = _clamp(rc.get("h"), 0.05, 1.0 - py, min(0.5, 1.0 - py))
+                fm = "contain" if str(rc.get("fit_mode") or rc.get("fitMode") or "").lower() == "contain" else "cover"
+                return {"x": px, "y": py, "w": pw, "h": ph, "fit_mode": fm}
+
+            def _norm_panel(raw_p: Any, fallback_crop: Dict[str, Any]) -> Dict[str, Any]:
+                rp = raw_p if isinstance(raw_p, dict) else {}
+                src_id = str(rp.get("source_id") or rp.get("sourceId") or "primary")
+                c_obj = _norm_pane_crop(rp.get("crop") or fallback_crop, fallback_crop["y"])
+                raw_ce = rp.get("crop_enabled") if "crop_enabled" in rp else rp.get("cropEnabled")
+                crop_en = (
+                    bool(raw_ce)
+                    if raw_ce is not None
+                    else not (c_obj["x"] <= 0.002 and c_obj["y"] <= 0.002 and c_obj["w"] >= 0.998 and c_obj["h"] >= 0.998)
+                )
+                vol_default = 1.0 if src_id == "primary" else 0.0
+                return {
+                    "source_id": src_id,
+                    "crop_enabled": crop_en,
+                    "crop": c_obj,
+                    "label": str(rp.get("label") or "")[:80] or None,
+                    "volume": _clamp(rp.get("volume"), 0.0, 2.0, vol_default),
+                }
+
+            raw_top_c = params.get("top_crop") or params.get("topCrop")
+            raw_bot_c = params.get("bottom_crop") or params.get("bottomCrop")
+            norm_top_c = _norm_pane_crop(raw_top_c, 0.0)
+            norm_bot_c = _norm_pane_crop(raw_bot_c, 0.5)
+            raw_top_p = params.get("top_panel") or params.get("topPanel")
+            raw_bot_p = params.get("bottom_panel") or params.get("bottomPanel")
+            top_panel = _norm_panel(raw_top_p, norm_top_c) if (raw_top_p or raw_top_c) else None
+            bot_panel = _norm_panel(raw_bot_p, norm_bot_c) if (raw_bot_p or raw_bot_c) else None
+
+            raw_mode = str(params.get("mode") or "vertical_stack")
+            mode = raw_mode if raw_mode in {"vertical_stack", "vertical", "horizontal"} else "vertical_stack"
+            params = {
+                "enabled": bool(params.get("enabled", True)),
+                "mode": mode,
+                "top_ratio": _clamp(params.get("top_ratio") or params.get("topRatio"), 0.25, 0.75, 0.5),
+                "top_crop": top_panel["crop"] if top_panel else norm_top_c,
+                "bottom_crop": bot_panel["crop"] if bot_panel else norm_bot_c,
+                **({"top_panel": top_panel} if top_panel is not None else {}),
+                **({"bottom_panel": bot_panel} if bot_panel is not None else {}),
+            }
+            if params["enabled"] and is_overlapping_split_layout(params, strict=False, max_iou=0.80):
+                continue
+            if step.get("params", {}).get("start") is not None or step.get("params", {}).get("end") is not None:
+                ss = _clamp(step.get("params", {}).get("start"), 0.0, max(0.0, max_t - 0.3), 0.0)
+                se = min(max_t, max(ss + 0.3, _clamp(step.get("params", {}).get("end"), 0.0, max_t, min(max_t, ss + 3.5))))
+                params["start"] = ss
+                params["end"] = se
+        elif action == "update_split_panel":
+            panel_key = "top" if str(params.get("panel") or "").lower() == "top" else "bottom"
+            out_p: Dict[str, Any] = {"panel": panel_key}
+            if params.get("source_id") or params.get("sourceId"):
+                out_p["source_id"] = str(params.get("source_id") or params.get("sourceId"))
+            if "crop_enabled" in params or "cropEnabled" in params:
+                out_p["crop_enabled"] = bool(
+                    params.get("crop_enabled") if "crop_enabled" in params else params.get("cropEnabled")
+                )
+            if isinstance(params.get("crop"), dict):
+                rc = params["crop"]
+                norm_uc = normalize_vision_box(rc)
+                if norm_uc is not None:
+                    px, py, pw, ph = norm_uc["x"], norm_uc["y"], norm_uc["w"], norm_uc["h"]
+                else:
+                    px = _clamp(rc.get("x"), 0.0, 0.95, 0.0)
+                    py = _clamp(rc.get("y"), 0.0, 0.95, 0.0)
+                    pw = _clamp(rc.get("w"), 0.05, 1.0 - px, 1.0 - px)
+                    ph = _clamp(rc.get("h"), 0.05, 1.0 - py, 1.0 - py)
+                fm = "contain" if str(rc.get("fit_mode") or rc.get("fitMode") or "").lower() == "contain" else "cover"
+                out_p["crop"] = {"x": px, "y": py, "w": pw, "h": ph, "fit_mode": fm}
+            if params.get("fit_mode") or params.get("fitMode"):
+                out_p["fit_mode"] = "contain" if str(params.get("fit_mode") or params.get("fitMode")).lower() == "contain" else "cover"
+            if params.get("label") is not None:
+                out_p["label"] = str(params.get("label"))[:80]
+            if params.get("volume") is not None:
+                out_p["volume"] = _clamp(params.get("volume"), 0.0, 2.0, 1.0)
+            if params.get("top_ratio") is not None or params.get("topRatio") is not None:
+                out_p["top_ratio"] = _clamp(params.get("top_ratio") or params.get("topRatio"), 0.25, 0.75, 0.5)
+            params = out_p
+        elif action == "set_timed_crops":
+            raw_crops = params.get("crops") if isinstance(params.get("crops"), list) else []
+            norm_crops: List[Dict[str, Any]] = []
+            for rc in raw_crops:
+                if not isinstance(rc, dict):
+                    continue
+                cx = _clamp(rc.get("x"), 0.0, 0.9, 0.0)
+                cy = _clamp(rc.get("y"), 0.0, 0.9, 0.0)
+                cw = _clamp(rc.get("w"), 0.1, 1.0 - cx, 1.0 - cx)
+                ch = _clamp(rc.get("h"), 0.1, 1.0 - cy, 1.0 - cy)
+                cs = _clamp(rc.get("start"), 0.0, max(0.0, max_t - 0.3), 0.0)
+                ce = min(max_t, max(cs + 0.3, _clamp(rc.get("end"), 0.0, max_t, min(max_t, cs + 2.5))))
+                fm = "cover" if str(rc.get("fit_mode") or rc.get("fitMode") or "").lower() == "cover" else "contain"
+                norm_crops.append({"x": cx, "y": cy, "w": cw, "h": ch, "start": cs, "end": ce, "fit_mode": fm})
+            params = {"crops": norm_crops}
 
         plan["planned_steps"].append(
             {
@@ -571,10 +842,97 @@ def _sanitize_visual_plan(raw: Dict[str, Any], total_tl_dur: float) -> Dict[str,
     return plan
 
 
+def project_visual_plan_to_canvas(
+    plan: Dict[str, Any],
+    project_state: ProjectState,
+    is_raw_source: bool = True,
+) -> Dict[str, Any]:
+    """
+    Projects raw-source frame coordinates (add_drawing points and add_zoom_effect focus)
+    into final-canvas 0.0-1.0 coordinates via canvas_geometry.py, accounting for
+    targetAspectRatio, active crop, and active split-screen layout.
+    """
+    if not is_raw_source or not isinstance(plan, dict):
+        return plan
+
+    out = copy.deepcopy(plan)
+    ws = project_state.workspaceState
+    src = project_state.sourceVideo
+    split = ws.splitScreen if (ws.splitScreen is not None and ws.splitScreen.enabled) else None
+    static_crop = ws.crop if (ws.crop is not None and ws.crop.start is None and ws.crop.end is None) else None
+
+    def _point_in_crop(px: float, py: float, crop_rect: Optional[VideoCropRect]) -> bool:
+        if crop_rect is None:
+            return False
+        return (
+            crop_rect.x <= px <= crop_rect.x + crop_rect.w
+            and crop_rect.y <= py <= crop_rect.y + crop_rect.h
+        )
+
+    for step in out.get("planned_steps") or []:
+        if not isinstance(step, dict):
+            continue
+        action = step.get("action")
+        params = step.get("params")
+        if not isinstance(params, dict):
+            continue
+        if action == "add_drawing" and isinstance(params.get("points"), list):
+            raw_pts = [
+                DrawingPoint(
+                    x=_clamp(pt.get("x"), 0.0, 1.0, 0.5),
+                    y=_clamp(pt.get("y"), 0.0, 1.0, 0.5),
+                )
+                for pt in params["points"]
+                if isinstance(pt, dict)
+            ]
+            if raw_pts:
+                avg_x = sum(p.x for p in raw_pts) / len(raw_pts)
+                avg_y = sum(p.y for p in raw_pts) / len(raw_pts)
+                prefer_bottom = bool(
+                    split is not None
+                    and _point_in_crop(avg_x, avg_y, split.bottomCrop)
+                    and not _point_in_crop(avg_x, avg_y, split.topCrop)
+                )
+                projected = project_source_points_to_canvas(
+                    raw_pts,
+                    target_aspect=ws.targetAspectRatio,
+                    source_width=src.width,
+                    source_height=src.height,
+                    crop=static_crop,
+                    split_screen=split,
+                    prefer_bottom_pane=prefer_bottom,
+                )
+                params["points"] = [{"x": p.x, "y": p.y} for p in projected]
+        elif action == "add_zoom_effect":
+            fx = _clamp(params.get("focus_x"), 0.0, 1.0, 0.5)
+            fy = _clamp(params.get("focus_y"), 0.0, 1.0, 0.5)
+            prefer_bottom = bool(
+                split is not None
+                and _point_in_crop(fx, fy, split.bottomCrop)
+                and not _point_in_crop(fx, fy, split.topCrop)
+            )
+            projected = project_source_points_to_canvas(
+                [DrawingPoint(x=fx, y=fy)],
+                target_aspect=ws.targetAspectRatio,
+                source_width=src.width,
+                source_height=src.height,
+                crop=static_crop,
+                split_screen=split,
+                prefer_bottom_pane=prefer_bottom,
+            )
+            if projected:
+                params["focus_x"] = projected[0].x
+                params["focus_y"] = projected[0].y
+
+    return out
+
+
 def convert_visual_plan_to_tool_calls(
-    plan: Dict[str, Any], sfx_assets: Optional[List[SfxAsset]] = None
+    plan: Dict[str, Any],
+    sfx_assets: Optional[List[SfxAsset]] = None,
+    project_state: Optional[ProjectState] = None,
 ) -> List[ToolCallSchema]:
-    """Converts Gemini's structured planned_steps directly into ToolCallSchema (used as backup when Groq is unavailable)."""
+    """Converts Gemini/Vision's structured planned_steps directly into ToolCallSchema."""
     assets = sfx_assets or []
     calls: List[ToolCallSchema] = []
     for step in plan.get("planned_steps") or []:
@@ -582,8 +940,20 @@ def convert_visual_plan_to_tool_calls(
         params = dict(step.get("params") or {})
         if not action:
             continue
-        if action == "add_sfx_clip":
-            asset_id_hint = str(params.get("asset_id") or "").strip()
+        if action == "add_caption":
+            cap_text = " ".join(str(params.get("text") or "").strip().split())
+            if not cap_text:
+                continue
+            tl_s = _clamp(params.get("start"), 0.0, 99999.0, 0.0)
+            tl_e = max(tl_s + 0.4, _clamp(params.get("end"), 0.0, 99999.0, tl_s + 2.2))
+            src_s = _timeline_to_source_time(tl_s, project_state)
+            src_e = max(src_s + 0.4, _timeline_to_source_time(tl_e, project_state))
+            params["start"] = round(src_s, 2)
+            params["end"] = round(src_e, 2)
+            params["text"] = cap_text
+            params["kind"] = str(params.get("kind") or "commentary").strip().lower() or "commentary"
+        elif action == "add_sfx_clip":
+            asset_id_hint = str(params.get("asset_id") or params.get("sfx_id") or "").strip()
             chosen = next((a for a in assets if a.id == asset_id_hint), None) if assets and asset_id_hint else None
             if chosen is None and assets:
                 sfx_query = f"{params.get('sfx_name') or ''} {step.get('reason') or ''}".strip()
@@ -614,6 +984,8 @@ def plan_visual_edits_with_gemini(
     sfx_assets: Optional[List[SfxAsset]] = None,
     deep_think: bool = False,
     director_brief: Optional[Dict[str, Any]] = None,
+    split_intent: Optional[Dict[str, Any]] = None,
+    uploads_dir: Optional[Path] = None,
 ) -> Optional[Tuple[Dict[str, Any], str]]:
     """
     Stage 1 (Visual Planner Racer):
@@ -632,10 +1004,23 @@ def plan_visual_edits_with_gemini(
     if not source_mp4.is_file():
         return None
 
+    split_wants_crop = bool(
+        split_intent
+        and (
+            (split_intent.get("top") or {}).get("crop_enabled")
+            or (split_intent.get("bottom") or {}).get("crop_enabled")
+        )
+    )
+    mentions_split_layout = bool(
+        re.search(
+            r"\b(?:split[\s-]?screen|top\s+half|bottom\s+half|top\s+panel|bottom\s+panel|stacked)\b",
+            prompt.lower(),
+        )
+    )
     if director_brief and director_brief.get("vision_mode") in {"raw_source", "target_canvas"}:
-        wants_crop = director_brief["vision_mode"] == "raw_source"
+        wants_crop = director_brief["vision_mode"] == "raw_source" or split_wants_crop or mentions_split_layout
     else:
-        wants_crop = "crop" in prompt.lower()
+        wants_crop = ("crop" in prompt.lower()) or split_wants_crop or mentions_split_layout
     include_crop = not wants_crop
     include_aspect_pad = not wants_crop
     crop_obj = project_state.workspaceState.crop if (include_crop and (project_state.workspaceState.crop is None or (project_state.workspaceState.crop.start is None and project_state.workspaceState.crop.end is None))) else None
@@ -658,7 +1043,8 @@ def plan_visual_edits_with_gemini(
     now_ts = time.time()
     zooms_sig = ",".join(f"{z.id}:{z.start:.1f}" for z in (project_state.tracks.zooms or [])[:10])
     sfx_sig = "|".join(
-        f"{a.id}:{a.name}:{','.join(a.tags[:3])}" for a in (sfx_assets or [])[:25]
+        f"{a.id}:{a.name}:{','.join(a.tags[:4])}:{(a.use_case or a.description)[:40]}"
+        for a in (sfx_assets or [])[:25]
     )
     playhead_sig = round(float(project_state.workspaceState.playheadPosition or 0.0), 1)
     timed_crop_obj = project_state.workspaceState.crop
@@ -668,7 +1054,8 @@ def plan_visual_edits_with_gemini(
         else "none"
     )
     brief_sig = str((director_brief or {}).get("vision_brief") or "").strip().lower()
-    plan_cache_key = f"{kf_cache_key}::{sfx_sig}::{playhead_sig}::{timed_crop_sig}::{zooms_sig}::{prompt.strip().lower()}::{brief_sig}"
+    sec_sig = ",".join(sv.id for sv in (project_state.secondaryVideos or []))
+    plan_cache_key = f"{kf_cache_key}::{sfx_sig}::{playhead_sig}::{timed_crop_sig}::{zooms_sig}::{sec_sig}::{prompt.strip().lower()}::{brief_sig}"
 
     with _CACHE_LOCK:
         cached_plan = _VISUAL_PLAN_CACHE.get(plan_cache_key)
@@ -718,16 +1105,7 @@ def plan_visual_edits_with_gemini(
                             _KEYFRAME_CACHE.pop(oldest_kf, None)
                     _KEYFRAME_CACHE[kf_cache_key] = (now_ts, list(keyframes), total_tl_dur)
 
-        sfx_summary = [
-            {
-                "id": a.id,
-                "name": a.name,
-                "tags": a.tags,
-                "description": a.description,
-                "duration": a.duration,
-            }
-            for a in (sfx_assets or [])
-        ]
+        sfx_summary = build_live_sfx_catalog(sfx_assets)
 
         crop_coord_note = (
             f"- CROP COORDINATE & FRAMING RULE: The attached frames show the full uncropped, unpadded source video (NO aspect-ratio black bars), "
@@ -738,6 +1116,23 @@ def plan_visual_edits_with_gemini(
             if wants_crop
             else ""
         )
+        split_target_note = ""
+        if split_intent and split_wants_crop:
+            req_lines: List[str] = []
+            for pkey in ("top", "bottom"):
+                pinfo = split_intent.get(pkey) or {}
+                if pinfo.get("crop_enabled") and pinfo.get("source_id", "primary") == "primary":
+                    q = str(pinfo.get("query") or "primary subject")
+                    req_lines.append(
+                        f"  * {pkey.upper()} panel crop target (from primary video): '{q}'"
+                    )
+            if req_lines:
+                split_target_note = (
+                    "- DUAL-PANEL SPLIT-SCREEN CROP TARGETS: The user wants independent, TIGHT bounding box(es) in normalized 0.0..1.0 {x, y, w, h} (NOT 0..1000, NOT [ymin, xmin, ymax, xmax]) for:\n"
+                    + "\n".join(req_lines)
+                    + "\n  Inspect the attached raw source frames carefully to locate WHERE each requested subject/object/person actually sits anywhere in the frame (it may be a small inset box in any corner, along any edge, or in the center — NEVER guess, NEVER assume a fixed corner, and NEVER include unrelated overlays, chat boxes, or dark main-video margins around it). "
+                    + "Measure the tightest {x, y, w, h} enclosing ONLY that subject. Return BOTH `subjects` entries (with descriptive labels, exact `focus_x`, `focus_y`, and tight `box: {x, y, w, h}`) AND `panel_crops` (`{\"top\": {\"x\":..,\"y\":..,\"w\":..,\"h\":..,\"label\":..}, \"bottom\": {...}}`). Never duplicate boxes if two different targets were requested.\n"
+                )
         planner_instruction = (
             "You are Stage 1 (Visual Planner) for an AI video editor.\n"
             "Stage 2 CANNOT see images or video — it relies completely on YOUR visual observations.\n"
@@ -746,25 +1141,30 @@ def plan_visual_edits_with_gemini(
             "COORDINATE & PLANNING RULES:\n"
             "- Screen coordinates are normalized 0.0 to 1.0: x=0.0 left edge, x=0.5 center, x=1.0 right edge; "
             "y=0.0 top edge, y=0.5 center, y=1.0 bottom edge.\n"
-            f"{crop_coord_note}"
-            "- Always identify visible subjects (e.g. creator webcam, gameplay character, chat overlay) with `focus_x`, `focus_y`, and bounding `box: {x, y, w, h}`.\n"
+            f"{crop_coord_note}{split_target_note}"
+            "- Always identify visible subjects (e.g. inset speaker/camera, main scene/gameplay, overlays) dynamically wherever they appear, with `focus_x`, `focus_y`, and tight bounding `box: {x, y, w, h}`.\n"
             "- Always produce `detected_moments` listing chronologically WHAT THEY ARE DOING and any FUNNY / REACTION / ACTION / PUNCHLINE / AWKWARD / ROAST / WIN moments.\n"
+            "- CONDITIONAL SLOW-MO GROUNDING RULE: For conditional slow-mo requests (`IF ... slow-mo`), ONLY emit `set_clip_speed` (< 1.0x) if you observe a genuine visual impact, fail, twist, or strong reaction occurring AFTER 1.5s (never place conditional slow-mo at 0.0s or < 1.5s unless explicitly asked for slow-mo at the start/intro), and cap the burst to 0.5s–2.0s. If no real impact/twist occurs in the frames, emit ZERO `set_clip_speed` steps.\n"
+            "- VISUAL ACTION / COMMENTARY CAPTIONS RULE: When the user asks for captions/text describing what is happening on screen, reaction text, roasting what someone is doing, or visual commentary on silent/action moments, emit `add_caption` steps (`{start, end, text, kind: \"commentary\"}`) in Timeline Seconds (`TL`) anchored strictly to the real actions visible in the attached frames. Each commentary caption MUST be short and punchy (2-6 words) and describe what you actually see happening in those frames. NEVER invent generic filler text; if no notable visual action is visible, emit zero `add_caption` steps.\n"
             "- CRITICAL CROP vs ZOOM RULE: If the user asks to CROP (e.g. 'crop to creator face', 'replace the zoom with crop', 'crop showing reaction'), you MUST use `set_video_crop` — NEVER use `add_zoom_effect` when the user asked for a crop!\n"
+            "- SPLIT-SCREEN vs SINGLE-CAMERA RULE: For CONDITIONAL auto-split requests ('if both webcam and gameplay are visible...'), NEVER emit `set_split_screen` on single-camera IRL/vlog/podcast clips where only one camera view exists; use a single `set_video_crop` with `fit_mode: \"cover\"` centered on the speaker instead. For EXPLICIT 2-panel requests (e.g. naming objects/subjects for top and bottom panels), measure tight bounding boxes in `panel_crops` and `subjects`.\n"
             "- `set_video_crop` takes `{x, y, w, h}` (normalized 0.0..1.0 bounding box around the requested subject/face) PLUS optional `start` and `end` (in Timeline Seconds `TL`) when the user asks to crop at a specific moment/funny part or 'only for a while'.\n"
             "- If the user asks to REMOVE or REPLACE an existing zoom, include a `delete_zoom_effect` step with its `zoom_id` from `Active Zoom Effects`.\n"
-            "- SMART SFX PLACEMENT RULE: If the user asks to add sound effects applicable/fitting to the video, pick 2 to 6 key moments and match EACH moment to the best sound in `Available Uploaded SFX Library` using its exact `id`, `name`, `tags`, and `description`. Space SFX at least ~2.0s apart, avoid repeating the exact same sound unnecessarily across different moods, and emit one `add_sfx_clip` step per beat with `{start, asset_id, sfx_name, volume}` (volume typically 0.75 to 0.9).\n"
+            "- SMART SFX PLACEMENT RULE: For any SFX request (including open-ended prompts like 'add SFX that fits the video'), inspect EVERY entry in the live `Available Uploaded SFX Library` (`id`, `name`, `tags`, `use_case`, `duration_sec`). You may select ANY fitting `id` from the live library — do NOT restrict yourself to generic sound names. Pick 2 to 6 key visual/story moments, match each beat to the most semantically fitting `id` via its `name`, `tags`, and `use_case`, space triggers at least 1.8s apart, vary sounds across distinct beats, and emit one `add_sfx_clip` step per beat with `{start, asset_id, sfx_name, volume}` (volume typically 0.75 to 0.9).\n"
             "- Output VALID JSON ONLY matching this schema:\n"
             "{\n"
             '  "scene_summary": "Brief description of visual layout and overall funny/action story",\n'
             '  "subjects": [{"label": "creator facecam", "focus_x": 0.18, "focus_y": 0.22, "box": {"x": 0.04, "y": 0.05, "w": 0.28, "h": 0.34}}],\n'
+            '  "panel_crops": {"top": {"x": 0.04, "y": 0.05, "w": 0.28, "h": 0.34, "label": "requested top subject"}, "bottom": {"x": 0.45, "y": 0.20, "w": 0.40, "h": 0.50, "label": "requested bottom subject"}},\n'
             '  "detected_moments": [\n'
             '    {"start": 4.2, "end": 6.8, "moment_type": "funny" | "reaction" | "hook" | "action" | "buildup" | "punchline" | "highlight", "description": "What they are doing / why this part is funny or key", "target_subject": "creator facecam"}\n'
             "  ],\n"
             '  "planned_steps": [\n'
             '    {\n'
-            '      "action": "add_zoom_effect" | "delete_zoom_effect" | "add_drawing" | "add_sfx_clip" | "set_clip_speed" | "set_video_crop",\n'
+            '      "action": "add_caption" | "add_zoom_effect" | "delete_zoom_effect" | "add_drawing" | "add_sfx_clip" | "set_clip_speed" | "set_video_crop" | "set_split_screen" | "update_split_panel",\n'
             '      "reason": "Why & where on screen",\n'
             '      "params": {\n'
+            '        // add_caption: start, end (TL sec), text (2-6 words observed in frames), kind ("commentary")\n'
             '        // add_zoom_effect: start, end, kind ("punch_in"|"zoom_in"|"zoom_out"), start_scale, end_scale, focus_x, focus_y, easing\n'
             '        // delete_zoom_effect: zoom_id\n'
             '        // add_drawing: start, end, tool ("arrow"|"circle"|"rect"|"line"|"highlight"), points: [{"x":..,"y":..},{"x":..,"y":..}], color, stroke_width\n'
@@ -774,7 +1174,7 @@ def plan_visual_edits_with_gemini(
             "      }\n"
             "    }\n"
             "  ],\n"
-            '  "recommended_sfx_moods": ["whoosh", "laugh", "boom"]\n'
+            '  "recommended_sfx_moods": ["impact", "reaction", "transition"]\n'
             "}\n"
         )
 
@@ -795,8 +1195,18 @@ def plan_visual_edits_with_gemini(
                 )
                 + "\n"
             )
+        clip_notes_matches = re.findall(
+            r"(?im)^[ \t]*(?:[#>*\-]+\s*)?(?:clip\s+notes|clip\s+context|notes|context)[ \t]*:[ \t]*(.+)$",
+            prompt or "",
+        )
+        clip_notes_block = (
+            "User Clip Hints:\n" + "\n".join(f"- {m.strip()}" for m in clip_notes_matches if m.strip()) + "\n"
+            if clip_notes_matches
+            else ""
+        )
         prompt_context = (
             f"{director_block}"
+            f"{clip_notes_block}"
             f"User Prompt: {prompt}\n"
             f"Target Aspect Ratio: {project_state.workspaceState.targetAspectRatio}\n"
             f"Total Timeline Duration: {total_tl_dur:.2f}s\n"
@@ -815,7 +1225,12 @@ def plan_visual_edits_with_gemini(
                 or raw_dict.get("scene_summary")
             ):
                 raise ValueError("Visual response lacked structured visual fields")
-            return _sanitize_visual_plan(raw_dict, total_tl_dur)
+            sanitized = _sanitize_visual_plan(raw_dict, total_tl_dur)
+            return project_visual_plan_to_canvas(
+                sanitized,
+                project_state,
+                is_raw_source=not include_aspect_pad,
+            )
 
         # 1. Keyframe-First Parallel Race across Gemini + NVIDIA Vision models
         if keyframes:
@@ -881,6 +1296,88 @@ def plan_visual_edits_with_gemini(
                         hedge_delay_sec=0.0,
                     )
                     tag = f"{winner['provider']}:{winner['model']} ({winner['latency_ms']:.0f}ms)"
+                    # Inspect any secondary video panel requesting a crop in the same pass
+                    if split_intent:
+                        for pkey in ("top", "bottom"):
+                            pinfo = split_intent.get(pkey) or {}
+                            sec_id = str(pinfo.get("source_id") or "primary")
+                            if not pinfo.get("crop_enabled") or sec_id == "primary":
+                                continue
+                            sec_obj = next(
+                                (sv for sv in (project_state.secondaryVideos or []) if sv.id == sec_id),
+                                None,
+                            )
+                            sec_path: Optional[Path] = None
+                            if sec_obj is not None:
+                                if sec_obj.filePath and Path(sec_obj.filePath).is_file():
+                                    sec_path = Path(sec_obj.filePath)
+                                elif uploads_dir is not None and sec_obj.mediaUrl:
+                                    cand = (uploads_dir / Path(sec_obj.mediaUrl).name).resolve()
+                                    if cand.is_file():
+                                        sec_path = cand
+                            if sec_path is not None:
+                                sec_kf = _extract_secondary_video_keyframes(sec_path, work_dir, sec_id)
+                                if sec_kf:
+                                    sec_query = str(pinfo.get("query") or "primary subject")
+                                    sec_sys = (
+                                        "Locate the requested subject/object in these video frames. "
+                                        'Return VALID JSON ONLY: {"box":{"x":0.0,"y":0.0,"w":1.0,"h":1.0},"label":"..."}'
+                                    )
+                                    sec_user = f"Find tight normalized 0.0-1.0 bounding box for: {sec_query}"
+                                    sec_cands: List[Dict[str, Any]] = []
+                                    if has_gemini:
+                                        sec_parts: List[Any] = []
+                                        for _, jb in sec_kf:
+                                            sec_parts.append(types.Part.from_bytes(data=jb, mime_type="image/jpeg"))
+                                        sec_parts.append(sec_user)
+                                        for gm in get_gemini_models_chain()[:2]:
+                                            def _run_sec_gem(m_id: str = gm, parts: List[Any] = sec_parts) -> str:
+                                                gc = genai.Client(api_key=gemini_key, http_options=types.HttpOptions(timeout=30000))
+                                                r = gc.models.generate_content(
+                                                    model=m_id,
+                                                    contents=parts,
+                                                    config=types.GenerateContentConfig(
+                                                        system_instruction=sec_sys,
+                                                        response_mime_type="application/json",
+                                                        temperature=0.1,
+                                                    ),
+                                                )
+                                                return r.text or ""
+                                            sec_cands.append({"provider": "gemini", "model": gm, "fn": _run_sec_gem})
+                                    if has_nvidia:
+                                        nv_sec = build_nvidia_vision_user_content(sec_user, sec_kf)
+                                        for nm in get_nvidia_vision_models_chain()[:2]:
+                                            def _run_sec_nv(m_id: str = nm, content: Any = nv_sec) -> str:
+                                                return call_nvidia_chat(
+                                                    model_id=m_id,
+                                                    messages=[{"role": "system", "content": sec_sys}, {"role": "user", "content": content}],
+                                                    temperature=0.1,
+                                                    max_tokens=1024,
+                                                    timeout=25.0,
+                                                )
+                                            sec_cands.append({"provider": "nvidia", "model": nm, "fn": _run_sec_nv})
+                                    if sec_cands:
+                                        try:
+                                            sec_res, _ = race_ai_candidates(
+                                                sec_cands,
+                                                validate_fn=lambda txt: _strip_json_dict(str(txt or "")),
+                                                label=f"sec_crop_{pkey}",
+                                                max_workers=2,
+                                                per_race_timeout=30.0,
+                                                hedge_delay_sec=0.0,
+                                            )
+                                            sb = sec_res.get("box") if isinstance(sec_res.get("box"), (dict, list, tuple)) else sec_res
+                                            norm_sb = normalize_vision_box(sb)
+                                            if norm_sb is not None:
+                                                sanitized.setdefault("panel_crops", {})[pkey] = {
+                                                    "x": norm_sb["x"],
+                                                    "y": norm_sb["y"],
+                                                    "w": norm_sb["w"],
+                                                    "h": norm_sb["h"],
+                                                    "label": str(sec_res.get("label") or sec_query)[:80],
+                                                }
+                                        except Exception:
+                                            pass
                     with _CACHE_LOCK:
                         if len(_VISUAL_PLAN_CACHE) >= 16:
                             oldest_plan = next(iter(_VISUAL_PLAN_CACHE), None)

@@ -386,23 +386,101 @@ def _create_demo_sample_video(video_path: Path, duration: float = 45.0) -> Dict[
     }
 
 
-def _probe_media_duration(media_path: Path, ffmpeg_bin: Optional[str] = None) -> Optional[float]:
+def _normalize_ffmpeg_path(path: Path) -> str:
+    """Returns a normalized filesystem path string suitable for FFmpeg/FFprobe CLI arguments."""
+    return str(path.resolve())
+
+
+def _find_ffprobe(ffmpeg_bin: Optional[str] = None) -> Optional[str]:
     ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        return str(Path(ffprobe_bin))
+    if ffmpeg_bin:
+        ff_path = Path(ffmpeg_bin)
+        cand = ff_path.with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def probe_media_dimensions(
+    media_path: Path, ffmpeg_bin: Optional[str] = None
+) -> Tuple[Optional[int], Optional[int]]:
+    """Probes video stream width and height via ffprobe, with ffmpeg stderr fallback."""
+    norm_path = _normalize_ffmpeg_path(media_path)
+    ffprobe_bin = _find_ffprobe(ffmpeg_bin)
     if ffprobe_bin:
         res = subprocess.run(
             [
-                str(Path(ffprobe_bin)),
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "json",
+                norm_path,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if res.returncode == 0 and res.stdout:
+            try:
+                payload = json.loads(res.stdout)
+                streams = payload.get("streams") or []
+                if streams and isinstance(streams[0], dict):
+                    w = int(streams[0].get("width") or 0)
+                    h = int(streams[0].get("height") or 0)
+                    if w > 0 and h > 0:
+                        return w, h
+            except (ValueError, TypeError):
+                pass
+
+    ff_exec = ffmpeg_bin or shutil.which("ffmpeg")
+    if ff_exec:
+        res = subprocess.run(
+            [ff_exec, "-nostdin", "-i", norm_path],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        for line in (res.stderr or "").splitlines():
+            if "Video:" not in line:
+                continue
+            m = re.search(r",\s*(\d{2,5})x(\d{2,5})(?:[\s,\[]|$)", line)
+            if m:
+                w, h = int(m.group(1)), int(m.group(2))
+                if w > 0 and h > 0:
+                    return w, h
+    return None, None
+
+
+def _probe_media_duration(media_path: Path, ffmpeg_bin: Optional[str] = None) -> Optional[float]:
+    ffprobe_bin = _find_ffprobe(ffmpeg_bin)
+    if ffprobe_bin:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
                 "-v",
                 "error",
                 "-show_entries",
                 "format=duration",
                 "-of",
                 "default=noprint_wrappers=1:nokey=1",
-                media_path.resolve().as_posix(),
+                _normalize_ffmpeg_path(media_path),
             ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         try:
             val = float(res.stdout.strip())
@@ -413,7 +491,7 @@ def _probe_media_duration(media_path: Path, ffmpeg_bin: Optional[str] = None) ->
 
     if ffmpeg_bin:
         res = subprocess.run(
-            [ffmpeg_bin, "-nostdin", "-i", media_path.resolve().as_posix()],
+            [ffmpeg_bin, "-nostdin", "-i", _normalize_ffmpeg_path(media_path)],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -462,40 +540,60 @@ def _ensure_mp4_file(
     ffmpeg_bin: str,
     force_reencode: bool = False,
 ) -> None:
-    if source_file.suffix.lower() == ".mp4" and not force_reencode:
-        if source_file.resolve() != target_mp4.resolve():
-            source_file.replace(target_mp4)
+    src_path = source_file.resolve()
+    dst_path = target_mp4.resolve()
+    if src_path.suffix.lower() == ".mp4" and not force_reencode:
+        if src_path != dst_path:
+            os.replace(src_path, dst_path)
         return
-    subprocess.run(
-        [
-            ffmpeg_bin,
-            "-y",
-            "-i",
-            source_file.resolve().as_posix(),
-            "-r",
-            "30",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-threads",
-            "2",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            target_mp4.resolve().as_posix(),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    if source_file.resolve() != target_mp4.resolve():
-        source_file.unlink(missing_ok=True)
+
+    tmp_mp4 = dst_path.parent / f"{dst_path.stem}.{uuid.uuid4().hex[:8]}.tmp.mp4"
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-nostdin",
+                "-y",
+                "-i",
+                _normalize_ffmpeg_path(src_path),
+                "-r",
+                "30",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-threads",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                _normalize_ffmpeg_path(tmp_mp4),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if res.returncode != 0:
+            err_tail = (res.stderr or "").strip()[-600:]
+            raise RuntimeError(
+                f"FFmpeg re-encode failed (exit {res.returncode}): {err_tail or 'no stderr'}"
+            )
+        if not tmp_mp4.exists() or tmp_mp4.stat().st_size <= 0:
+            raise RuntimeError(f"FFmpeg produced an empty MP4 at {tmp_mp4}")
+        os.replace(tmp_mp4, dst_path)
+        if src_path != dst_path:
+            src_path.unlink(missing_ok=True)
+    except Exception:
+        tmp_mp4.unlink(missing_ok=True)
+        raise
 
 
 def _format_duration_hms(seconds: float) -> str:
@@ -873,6 +971,7 @@ def _download_youtube_sync(youtube_url: str, project_id: str, downloads_dir: Pat
     if youtube_url.strip().lower() in {"demo://sample", "sample", "demo"}:
         meta = _create_demo_sample_video(video_path)
         audio_peaks = _extract_audio_and_peaks(video_path, audio_path)
+        width, height = probe_media_dimensions(video_path, ensure_ffmpeg_available())
         return {
             "project_id": project_id,
             "video_path": video_path,
@@ -880,6 +979,8 @@ def _download_youtube_sync(youtube_url: str, project_id: str, downloads_dir: Pat
             "title": meta["title"],
             "thumbnail": meta["thumbnail"],
             "duration": float(meta["duration"]),
+            "width": width,
+            "height": height,
             "heatmap": meta["heatmap"],
             "audio_peaks": audio_peaks,
             "is_demo": True,
@@ -943,6 +1044,7 @@ def _download_youtube_sync(youtube_url: str, project_id: str, downloads_dir: Pat
 
     audio_peaks = _extract_audio_and_peaks(video_path, audio_path)
     heatmap = _normalize_heatmap(raw_heatmap, audio_peaks, duration)
+    width, height = probe_media_dimensions(video_path, ffmpeg_bin)
 
     return {
         "project_id": project_id,
@@ -951,6 +1053,8 @@ def _download_youtube_sync(youtube_url: str, project_id: str, downloads_dir: Pat
         "title": title,
         "thumbnail": thumbnail,
         "duration": duration,
+        "width": width,
+        "height": height,
         "heatmap": heatmap,
         "audio_peaks": audio_peaks,
         "is_demo": False,
@@ -1038,11 +1142,13 @@ def _extract_youtube_json3_transcript(info: Dict[str, Any]) -> Optional[Dict[str
                 isinstance(s, dict) and s.get("tOffsetMs") is not None for s in segs
             )
 
+            from services.transcription import clean_caption_text
+
             for idx, sg in enumerate(segs):
                 if not isinstance(sg, dict):
                     continue
                 raw_utf8 = str(sg.get("utf8", ""))
-                clean_txt = " ".join(raw_utf8.replace("\n", " ").split())
+                clean_txt = clean_caption_text(raw_utf8)
                 if not clean_txt:
                     continue
                 seg_text_parts.append(clean_txt)
@@ -1603,14 +1709,15 @@ def download_youtube_clip_segments(
             seg_already_encoded.append(got_seg)
 
         if len(seg_files) == 1 and seg_already_encoded and seg_already_encoded[0]:
-            seg_files[0].replace(video_path)
+            os.replace(seg_files[0], video_path)
         elif len(seg_files) == 1:
-            subprocess.run(
+            res = subprocess.run(
                 [
                     ffmpeg_bin,
+                    "-nostdin",
                     "-y",
                     "-i",
-                    seg_files[0].resolve().as_posix(),
+                    _normalize_ffmpeg_path(seg_files[0]),
                     "-c:v",
                     "libx264",
                     "-preset",
@@ -1625,28 +1732,37 @@ def download_youtube_clip_segments(
                     "128k",
                     "-movflags",
                     "+faststart",
-                    video_path.resolve().as_posix(),
+                    _normalize_ffmpeg_path(video_path),
                 ],
-                check=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
+            if res.returncode != 0:
+                err_tail = (res.stderr or "").strip()[-600:]
+                raise RuntimeError(
+                    f"FFmpeg single-segment finalize failed (exit {res.returncode}): {err_tail or 'no stderr'}"
+                )
         else:
             lines = []
             for sf in seg_files:
                 safe_path = sf.resolve().as_posix().replace("'", "'\\''")
                 lines.append(f"file '{safe_path}'")
             concat_list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            subprocess.run(
+            res = subprocess.run(
                 [
                     ffmpeg_bin,
+                    "-nostdin",
                     "-y",
                     "-f",
                     "concat",
                     "-safe",
                     "0",
                     "-i",
-                    concat_list_path.resolve().as_posix(),
+                    _normalize_ffmpeg_path(concat_list_path),
                     "-c:v",
                     "libx264",
                     "-preset",
@@ -1661,12 +1777,20 @@ def download_youtube_clip_segments(
                     "128k",
                     "-movflags",
                     "+faststart",
-                    video_path.resolve().as_posix(),
+                    _normalize_ffmpeg_path(video_path),
                 ],
-                check=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
+            if res.returncode != 0:
+                err_tail = (res.stderr or "").strip()[-600:]
+                raise RuntimeError(
+                    f"FFmpeg segment concat failed (exit {res.returncode}): {err_tail or 'no stderr'}"
+                )
     finally:
         concat_list_path.unlink(missing_ok=True)
         for sf in downloads_dir.glob(f"_seg_{project_id}_*"):
@@ -1677,11 +1801,14 @@ def download_youtube_clip_segments(
     if not actual_duration or actual_duration <= 0:
         actual_duration = sum(float(s["source_end"]) - float(s["source_start"]) for s in normalized_ranges)
 
+    width, height = probe_media_dimensions(video_path, ffmpeg_bin)
     audio_peaks = _compute_peaks_from_media(video_path)
     return {
         "video_path": video_path,
         "audio_path": None,
         "duration": round(float(actual_duration), 2),
+        "width": width,
+        "height": height,
         "audio_peaks": audio_peaks,
         "normalized_ranges": normalized_ranges,
     }

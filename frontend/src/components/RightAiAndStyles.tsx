@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpDown,
   AudioLines,
   Bot,
   Brain,
@@ -8,6 +9,7 @@ import {
   ChevronUp,
   Copy,
   Crop,
+  Layers,
   Link2,
   Loader2,
   Maximize2,
@@ -21,7 +23,9 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Trash2,
   Undo2,
+  Upload,
   Volume2,
   VolumeX,
   Wand2,
@@ -88,8 +92,33 @@ export const RightAiAndStyles: React.FC = () => {
   const sfxLibrary = useEditorStore((s) => s.sfxLibrary);
   const isCropMode = useEditorStore((s) => s.isCropMode);
   const setIsCropMode = useEditorStore((s) => s.setIsCropMode);
+  const editingSplitPanel = useEditorStore((s) => s.editingSplitPanel);
+  const setEditingSplitPanel = useEditorStore((s) => s.setEditingSplitPanel);
   const set_video_crop = useEditorStore((s) => s.set_video_crop);
   const reset_video_crop = useEditorStore((s) => s.reset_video_crop);
+  const set_split_screen = useEditorStore((s) => s.set_split_screen);
+  const update_split_panel = useEditorStore((s) => s.update_split_panel);
+  const swap_split_panels = useEditorStore((s) => s.swap_split_panels);
+  const uploadSecondaryVideo = useEditorStore((s) => s.uploadSecondaryVideo);
+  const remove_secondary_video = useEditorStore((s) => s.remove_secondary_video);
+  const secondaryUploadRef = useRef<HTMLInputElement | null>(null);
+  const [isUploadingSecondary, setIsUploadingSecondary] = useState(false);
+
+  const splitScreen = project.workspaceState.splitScreen;
+  const secondaryVideos = project.secondaryVideos ?? [];
+  const isSplitEnabled = Boolean(splitScreen?.enabled);
+  const resolvedTopPanel = splitScreen?.topPanel ?? {
+    sourceId: 'primary',
+    cropEnabled: Boolean(splitScreen?.topCrop),
+    crop: splitScreen?.topCrop ?? { x: 0, y: 0, w: 1, h: 0.5, fitMode: 'cover' },
+    volume: 1.0,
+  };
+  const resolvedBottomPanel = splitScreen?.bottomPanel ?? {
+    sourceId: 'primary',
+    cropEnabled: Boolean(splitScreen?.bottomCrop),
+    crop: splitScreen?.bottomCrop ?? { x: 0, y: 0.5, w: 1, h: 0.5, fitMode: 'cover' },
+    volume: 1.0,
+  };
 
   const activeCampaign = getCampaignById(project.workspaceState.activeCampaignId);
   const overlayStyle = project.workspaceState.overlayStyle ?? DEFAULT_OVERLAY_STYLE;
@@ -352,6 +381,7 @@ export const RightAiAndStyles: React.FC = () => {
             generatedAssets,
             status: 'pending',
           },
+          qaReport: data.qa_report || null,
         });
         return;
       }
@@ -379,6 +409,7 @@ export const RightAiAndStyles: React.FC = () => {
         generatedAssets,
         campaignLabel: liveCampaign?.label,
         copyableCaption: postChecklist?.copyableCaption,
+        qaReport: data.qa_report || null,
       });
     } catch (err) {
       if (useEditorStore.getState().project.projectId !== reqProjectId) return;
@@ -984,6 +1015,93 @@ export const RightAiAndStyles: React.FC = () => {
                 <p className="text-[13px] leading-[1.55] text-slate-100 whitespace-pre-wrap break-words select-text">
                   {msg.content}
                 </p>
+
+                {msg.qaReport && (
+                  <div className="mt-1.5 rounded-lg bg-[#12161f]/90 border border-[#272f40] px-2.5 py-2 text-[11px] space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-semibold text-[10px] tracking-wide ${
+                            msg.qaReport.finalVerdict === 'PASS'
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                              : msg.qaReport.finalVerdict === 'PASS_AFTER_FIX'
+                                ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                                : msg.qaReport.finalVerdict === 'FALLBACK'
+                                  ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                                  : msg.qaReport.passed
+                                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                    : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                          }`}
+                        >
+                          {msg.qaReport.finalVerdict
+                            ? msg.qaReport.finalVerdict.replace(/_/g, ' ')
+                            : msg.qaReport.passed
+                              ? 'PASS'
+                              : 'ISSUES'}
+                        </span>
+                        <span
+                          className={`font-semibold ${
+                            msg.qaReport.passed ? 'text-slate-200' : 'text-amber-200'
+                          }`}
+                        >
+                          Critic QA
+                        </span>
+                      </div>
+                      <span
+                        className="text-[10px] text-slate-400 font-mono"
+                        title={msg.qaReport.reviewerModel ?? undefined}
+                      >
+                        {msg.qaReport.visionChecked
+                          ? `Vision QA: Checked (${msg.qaReport.roundsRun ?? 1}/${msg.qaReport.maxRounds ?? 3} rounds)`
+                          : 'Vision QA: Skipped'}
+                      </span>
+                    </div>
+
+                    {!msg.qaReport.visionChecked && msg.qaReport.visionSkipReason && (
+                      <div className="text-[10px] text-amber-300/90">
+                        Skip reason: {msg.qaReport.visionSkipReason}
+                      </div>
+                    )}
+
+                    {msg.qaReport.roundSummaries && msg.qaReport.roundSummaries.length > 0 && (
+                      <div className="space-y-0.5 border-t border-[#272f40]/80 pt-1">
+                        {msg.qaReport.roundSummaries.map((rs) => (
+                          <div
+                            key={`qa_round_${rs.round}`}
+                            className={`text-[10px] leading-snug ${
+                              rs.verdict === 'PASS'
+                                ? 'text-emerald-300/95'
+                                : rs.verdict === 'FAIL'
+                                  ? 'text-amber-300/95'
+                                  : 'text-slate-400'
+                            }`}
+                          >
+                            {rs.summary}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {msg.qaReport.detectedPanelCrops &&
+                      Object.keys(msg.qaReport.detectedPanelCrops).length > 0 && (
+                        <div className="text-[10px] text-slate-400 font-mono">
+                          Panel crops:{' '}
+                          {Object.entries(msg.qaReport.detectedPanelCrops)
+                            .map(
+                              ([k, b]) =>
+                                `${k}(x=${b.x.toFixed(2)},y=${b.y.toFixed(2)},w=${b.w.toFixed(2)},h=${b.h.toFixed(2)})`,
+                            )
+                            .join(' · ')}
+                        </div>
+                      )}
+
+                    {msg.qaReport.patches_applied.length > 0 && (
+                      <div className="text-[10px] text-sky-300">
+                        Auto-fixed: {msg.qaReport.patches_applied.join(' · ')}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {msg.generatedAssets && msg.generatedAssets.length > 0 && (
                   <div className="pt-1.5 space-y-1.5">
@@ -1905,6 +2023,267 @@ export const RightAiAndStyles: React.FC = () => {
             </div>
           )}
 
+          {/* Split / 2-Panel Multi-Source Layout */}
+          <div
+            className={`p-3 rounded-xl bg-[#1c212d] border space-y-2.5 ${
+              isSplitEnabled || editingSplitPanel ? 'border-cyan-400/40' : 'border-[#272f40]'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-cyan-300 flex items-center gap-1.5">
+                <Layers className="w-3.5 h-3.5" />
+                Split / 2-Panel
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={project.tracks.clips.length === 0}
+                  onClick={() => {
+                    if (isSplitEnabled) {
+                      setEditingSplitPanel(null);
+                      set_split_screen(null);
+                    } else {
+                      set_split_screen({
+                        enabled: true,
+                        mode: splitScreen?.mode ?? 'vertical_stack',
+                        topRatio: splitScreen?.topRatio ?? 0.5,
+                        topCrop: resolvedTopPanel.crop,
+                        bottomCrop: resolvedBottomPanel.crop,
+                        topPanel: resolvedTopPanel,
+                        bottomPanel: resolvedBottomPanel,
+                      });
+                    }
+                  }}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border transition disabled:opacity-40 cursor-pointer ${
+                    isSplitEnabled
+                      ? 'bg-cyan-400 text-slate-950 border-cyan-300'
+                      : 'bg-[#12161f] text-slate-300 border-[#272f40] hover:bg-[#171c28]'
+                  }`}
+                >
+                  {isSplitEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <input
+                ref={secondaryUploadRef}
+                type="file"
+                accept="video/*"
+                className="hidden"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  setIsUploadingSecondary(true);
+                  await uploadSecondaryVideo(file);
+                  setIsUploadingSecondary(false);
+                }}
+              />
+              <button
+                type="button"
+                disabled={isUploadingSecondary}
+                onClick={() => secondaryUploadRef.current?.click()}
+                className="flex-1 py-1.5 px-2 rounded-lg text-[11px] font-medium bg-[#12161f] hover:bg-[#171c28] border border-[#272f40] text-cyan-200 flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer"
+              >
+                {isUploadingSecondary ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Upload className="w-3 h-3" />
+                )}
+                {isUploadingSecondary ? 'Uploading...' : 'Add 2nd Video'}
+              </button>
+              <button
+                type="button"
+                disabled={!isSplitEnabled}
+                onClick={() => swap_split_panels()}
+                title="Swap Top & Bottom Panels"
+                className="py-1.5 px-2 rounded-lg text-[11px] bg-[#12161f] hover:bg-[#171c28] border border-[#272f40] text-slate-300 flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+              >
+                <ArrowUpDown className="w-3 h-3" />
+                Swap
+              </button>
+            </div>
+
+            {secondaryVideos.length > 0 && (
+              <div className="space-y-1">
+                {secondaryVideos.map((sv) => (
+                  <div
+                    key={sv.id}
+                    className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-[#12161f] border border-[#272f40] text-[11px]"
+                  >
+                    <span className="truncate text-slate-200" title={sv.name}>
+                      {sv.name} ({sv.duration.toFixed(1)}s)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => remove_secondary_video(sv.id)}
+                      className="text-slate-400 hover:text-rose-400 cursor-pointer shrink-0"
+                      title="Remove secondary video"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {isSplitEnabled && (
+              <div className="space-y-2.5 pt-1 border-t border-[#272f40]">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-slate-300">
+                    <span>Split Ratio (Top / Bottom)</span>
+                    <span className="font-mono text-cyan-300 tabular-nums">
+                      {Math.round((splitScreen?.topRatio ?? 0.5) * 100)}% /{' '}
+                      {Math.round((1 - (splitScreen?.topRatio ?? 0.5)) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={25}
+                    max={75}
+                    value={Math.round((splitScreen?.topRatio ?? 0.5) * 100)}
+                    onChange={(e) => {
+                      const ratio = Number(e.target.value) / 100;
+                      if (!splitScreen) return;
+                      set_split_screen({ ...splitScreen, topRatio: ratio });
+                    }}
+                    className="w-full accent-cyan-400 cursor-pointer"
+                  />
+                </div>
+
+                {(['top', 'bottom'] as const).map((panelKey) => {
+                  const panel = panelKey === 'top' ? resolvedTopPanel : resolvedBottomPanel;
+                  const isEditingThis = editingSplitPanel === panelKey;
+                  const fitMode = panel.crop?.fitMode === 'contain' ? 'contain' : 'cover';
+                  return (
+                    <div
+                      key={panelKey}
+                      className={`p-2 rounded-lg bg-[#12161f] border space-y-2 ${
+                        isEditingThis ? 'border-cyan-400/60' : 'border-[#272f40]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-200">
+                          {panelKey === 'top' ? 'Top Panel' : 'Bottom Panel'}
+                          {panel.label ? ` · ${panel.label}` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            update_split_panel(panelKey, {
+                              cropEnabled: !panel.cropEnabled,
+                              crop: !panel.cropEnabled
+                                ? panel.crop
+                                : { x: 0, y: 0, w: 1, h: 1, fitMode: panel.crop.fitMode ?? 'contain' },
+                            })
+                          }
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border cursor-pointer ${
+                            panel.cropEnabled
+                              ? 'bg-amber-400/20 text-amber-300 border-amber-400/40'
+                              : 'bg-[#1c212d] text-slate-400 border-[#272f40]'
+                          }`}
+                        >
+                          Crop {panel.cropEnabled ? 'ON' : 'OFF'}
+                        </button>
+                      </div>
+
+                      <select
+                        value={panel.sourceId}
+                        onChange={(e) =>
+                          update_split_panel(panelKey, { sourceId: e.target.value })
+                        }
+                        className="w-full bg-[#1c212d] border border-[#272f40] rounded-lg px-2 py-1 text-[11px] text-slate-200 outline-none focus:border-cyan-400"
+                      >
+                        <option value="primary">Original Video</option>
+                        {secondaryVideos.map((sv) => (
+                          <option key={sv.id} value={sv.id}>
+                            2nd: {sv.name}
+                          </option>
+                        ))}
+                      </select>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            update_split_panel(panelKey, {
+                              crop: {
+                                fitMode: fitMode === 'cover' ? 'contain' : 'cover',
+                              },
+                            })
+                          }
+                          className="py-1 px-2 rounded-md text-[11px] bg-[#1c212d] hover:bg-[#242b3b] border border-[#272f40] text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          {fitMode === 'cover' ? (
+                            <Maximize2 className="w-3 h-3 text-cyan-300" />
+                          ) : (
+                            <Minimize2 className="w-3 h-3 text-slate-300" />
+                          )}
+                          {fitMode === 'cover' ? 'Fill / Cover' : 'Fit / Contain'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingSplitPanel(isEditingThis ? null : panelKey)
+                          }
+                          className={`py-1 px-2 rounded-md text-[11px] font-medium border flex items-center justify-center gap-1 cursor-pointer ${
+                            isEditingThis
+                              ? 'bg-cyan-400 text-slate-950 border-cyan-300 font-semibold'
+                              : 'bg-[#1c212d] hover:bg-[#242b3b] border-[#272f40] text-amber-200'
+                          }`}
+                        >
+                          <Crop className="w-3 h-3" />
+                          {isEditingThis
+                            ? 'Done Editing'
+                            : panelKey === 'top'
+                              ? 'Edit Top Crop'
+                              : 'Edit Bottom Crop'}
+                        </button>
+                      </div>
+
+                      {panel.sourceId !== 'primary' && (
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              update_split_panel(panelKey, {
+                                volume: panel.volume > 0.01 ? 0 : 1,
+                              })
+                            }
+                            className="p-1 rounded bg-[#1c212d] border border-[#272f40] text-slate-300 hover:text-white cursor-pointer"
+                            title={panel.volume > 0.01 ? 'Mute 2nd video' : 'Unmute 2nd video'}
+                          >
+                            {panel.volume > 0.01 ? (
+                              <Volume2 className="w-3.5 h-3.5 text-cyan-300" />
+                            ) : (
+                              <VolumeX className="w-3.5 h-3.5 text-slate-500" />
+                            )}
+                          </button>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={Math.round(Math.min(1, Math.max(0, panel.volume)) * 100)}
+                            onChange={(e) =>
+                              update_split_panel(panelKey, {
+                                volume: Number(e.target.value) / 100,
+                              })
+                            }
+                            className="flex-1 accent-cyan-400 cursor-pointer"
+                          />
+                          <span className="text-[10px] font-mono text-slate-400 w-8 text-right tabular-nums">
+                            {Math.round(Math.min(1, Math.max(0, panel.volume)) * 100)}%
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           {/* Video Crop Framing */}
           <div
             className={`p-3 rounded-xl bg-[#1c212d] border space-y-2.5 ${
@@ -2338,20 +2717,73 @@ export const RightAiAndStyles: React.FC = () => {
             </div>
 
             <div className="space-y-1">
-              <label className="text-[11px] font-medium text-slate-300">Position</label>
+              <div className="flex items-center justify-between">
+                <label className="text-[11px] font-medium text-slate-300">
+                  Position
+                  {(style.posX != null || style.posY != null) && (
+                    <span className="ml-1.5 text-[10px] text-amber-300 font-mono">
+                      (Dragged)
+                    </span>
+                  )}
+                </label>
+                {(style.posX != null || style.posY != null) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      change_caption_style({
+                        position: style.position,
+                        pos_x: null,
+                        pos_y: null,
+                      })
+                    }
+                    className="text-[10px] text-amber-300 hover:underline cursor-pointer"
+                  >
+                    Reset Pos
+                  </button>
+                )}
+              </div>
               <div className="grid grid-cols-3 gap-1.5">
                 {positions.map((pos) => (
                   <button
                     key={pos}
                     type="button"
-                    onClick={() => change_caption_style({ position: pos })}
+                    onClick={() =>
+                      change_caption_style({ position: pos, pos_x: null, pos_y: null })
+                    }
                     className={`py-1.5 rounded-lg text-xs capitalize border transition cursor-pointer ${
-                      style.position === pos
+                      style.position === pos &&
+                      style.posX == null &&
+                      style.posY == null
                         ? 'bg-amber-400 text-slate-950 border-amber-400 font-semibold'
                         : 'bg-[#12161f] border-[#272f40] text-slate-300 hover:border-[#333c4e]'
                     }`}
                   >
                     {pos}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex justify-between text-[11px]">
+                <span className="text-slate-300 font-medium">Words / Line</span>
+                <span className="font-mono text-amber-300 tabular-nums">
+                  {style.maxWordsPerLine ?? 4}
+                </span>
+              </div>
+              <div className="grid grid-cols-5 gap-1.5">
+                {[2, 3, 4, 5, 6].map((cnt) => (
+                  <button
+                    key={cnt}
+                    type="button"
+                    onClick={() => change_caption_style({ max_words_per_line: cnt })}
+                    className={`py-1 rounded-lg text-xs border transition cursor-pointer ${
+                      (style.maxWordsPerLine ?? 4) === cnt
+                        ? 'bg-amber-400 text-slate-950 border-amber-400 font-semibold'
+                        : 'bg-[#12161f] border-[#272f40] text-slate-300 hover:border-[#333c4e]'
+                    }`}
+                  >
+                    {cnt}
                   </button>
                 ))}
               </div>

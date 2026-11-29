@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { temporal } from 'zundo';
 import { buildCampaignAssistantNotice, getCampaignById } from '../config/campaigns';
+import { transformDrawingsForLayoutChange } from '../utils/canvasGeometry';
 import type {
   AiActionLogItem,
   AiChatMessage,
@@ -19,8 +20,12 @@ import type {
   ModelStatus,
   OverlayStyle,
   ProjectState,
+  SecondaryVideo,
   SfxAsset,
   SfxClipItem,
+  SplitScreenLayout,
+  SplitScreenMode,
+  SplitScreenPanel,
   TimeRange,
   ToolCall,
   VideoCropRect,
@@ -66,6 +71,23 @@ function recalculateTimeline(clips: ClipItem[]): ClipItem[] {
   });
 }
 
+function cleanCaptionText(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/&gt;/gi, '>')
+    .replace(/&lt;/gi, '<')
+    .replace(/&amp;/gi, '&')
+    .replace(/&#39;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/[♪♫]+/g, ' ')
+    .replace(/\[(?:music|applause|laughter|laughing|cheering|cheers|silence|inaudible|crosstalk|singing|sound|sfx|noise|bell|beep|bleep|gasps?|sighs?|groans?|clapping|booing|_+\s*|[^\]]{1,28}\b(?:music|playing|sfx|applause|laughter)\b[^\]]*)\]/gi, ' ')
+    .replace(/\((?:music|applause|laughter|laughing|cheering|cheers|silence|inaudible|singing)\)/gi, ' ')
+    .replace(/(?:^|\s)>{2,}\s*/g, ' ')
+    .replace(/^\s*>\s+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function buildCaptionsLocally(
   transcript: CachedTranscript | null,
   startTime?: number,
@@ -76,11 +98,14 @@ function buildCaptionsLocally(
     return [];
   }
 
-  const filtered = transcript.words.filter((w) => {
-    if (startTime !== undefined && w.end < startTime) return false;
-    if (endTime !== undefined && w.start > endTime) return false;
-    return true;
-  });
+  const filtered = transcript.words
+    .filter((w) => {
+      if (startTime !== undefined && w.end < startTime) return false;
+      if (endTime !== undefined && w.start > endTime) return false;
+      return true;
+    })
+    .map((w) => ({ ...w, word: cleanCaptionText(w.word) }))
+    .filter((w) => w.word.length > 0);
 
   if (filtered.length === 0) return [];
 
@@ -183,12 +208,16 @@ function remapTimelineEffects(
   newClips: ClipItem[],
   tracks: Pick<ProjectState['tracks'], 'zooms' | 'drawings' | 'sfx' | 'audioEdits'>,
   crop: VideoCropRect | null | undefined,
+  timedCrops?: VideoCropRect[] | undefined,
+  splitScreen?: SplitScreenLayout | null | undefined,
 ): {
   zooms: ZoomEffectItem[];
   drawings: DrawingItem[];
   sfx: SfxClipItem[];
   audioEdits: AudioEditItem[];
   crop: VideoCropRect | null;
+  timedCrops: VideoCropRect[];
+  splitScreen: SplitScreenLayout | null;
 } {
   const totalNewDur = newClips.reduce((acc, c) => acc + c.duration, 0);
 
@@ -262,6 +291,52 @@ function remapTimelineEffects(
     }
   }
 
+  let timedCropsChanged = false;
+  const nextTimedCrops: VideoCropRect[] = [];
+  for (const tc of timedCrops ?? []) {
+    if (tc.start != null && tc.end != null) {
+      const mappedTc = projectTlSpanToNewClips(tc.start, tc.end, oldClips, newClips);
+      if (!mappedTc || mappedTc.end - mappedTc.start < 0.2) {
+        timedCropsChanged = true;
+        continue;
+      }
+      if (mappedTc.start !== tc.start || mappedTc.end !== tc.end) {
+        timedCropsChanged = true;
+        nextTimedCrops.push({
+          ...tc,
+          start: Number(mappedTc.start.toFixed(2)),
+          end: Number(mappedTc.end.toFixed(2)),
+        });
+      } else {
+        nextTimedCrops.push(tc);
+      }
+    } else {
+      nextTimedCrops.push(tc);
+    }
+  }
+
+  let nextSplitScreen: SplitScreenLayout | null = splitScreen ?? null;
+  if (splitScreen && splitScreen.start != null && splitScreen.end != null) {
+    const mappedSplit = projectTlSpanToNewClips(
+      splitScreen.start,
+      splitScreen.end,
+      oldClips,
+      newClips,
+    );
+    if (!mappedSplit || mappedSplit.end - mappedSplit.start < 0.2) {
+      nextSplitScreen = null;
+    } else if (
+      mappedSplit.start !== splitScreen.start ||
+      mappedSplit.end !== splitScreen.end
+    ) {
+      nextSplitScreen = {
+        ...splitScreen,
+        start: Number(mappedSplit.start.toFixed(2)),
+        end: Number(mappedSplit.end.toFixed(2)),
+      };
+    }
+  }
+
   let audioEditsChanged = false;
   const nextAudioEdits: AudioEditItem[] = [];
   for (const ae of tracks.audioEdits ?? []) {
@@ -284,6 +359,8 @@ function remapTimelineEffects(
     sfx: sfxChanged ? nextSfx : (tracks.sfx ?? []),
     audioEdits: audioEditsChanged ? nextAudioEdits : (tracks.audioEdits ?? []),
     crop: nextCrop,
+    timedCrops: timedCropsChanged ? nextTimedCrops : (timedCrops ?? []),
+    splitScreen: nextSplitScreen,
   };
 }
 
@@ -292,11 +369,84 @@ function overlapsProtectedCaption(
   protectedCaptions: CaptionItem[],
 ): boolean {
   return protectedCaptions.some((pc) => {
+    if (pc.kind === 'commentary' || pc.captionKind === 'commentary') {
+      return false;
+    }
     const overlap =
       Math.min(candidate.end, pc.end) - Math.max(candidate.start, pc.start);
     const dur = Math.max(0.1, candidate.end - candidate.start);
     return overlap > dur * 0.35;
   });
+}
+
+function isFullCropRect(rect?: VideoCropRect | null): boolean {
+  if (!rect) return true;
+  return (
+    Number(rect.x ?? 0) <= 0.002 &&
+    Number(rect.y ?? 0) <= 0.002 &&
+    Number(rect.w ?? 1) >= 0.998 &&
+    Number(rect.h ?? 1) >= 0.998
+  );
+}
+
+function normalizeSplitPanel(
+  raw: unknown,
+  fallbackCrop: VideoCropRect,
+  fallbackSourceId = 'primary',
+): SplitScreenPanel {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const cropRaw =
+    obj.crop && typeof obj.crop === 'object'
+      ? (obj.crop as Record<string, unknown>)
+      : null;
+  const sourceId = String(obj.sourceId ?? obj.source_id ?? fallbackSourceId) || 'primary';
+  const fitRaw = cropRaw?.fitMode ?? cropRaw?.fit_mode ?? obj.fitMode ?? obj.fit_mode;
+  const parsedCrop: VideoCropRect = cropRaw
+    ? {
+        x: Number(cropRaw.x ?? fallbackCrop.x ?? 0),
+        y: Number(cropRaw.y ?? fallbackCrop.y ?? 0),
+        w: Number(cropRaw.w ?? fallbackCrop.w ?? 1),
+        h: Number(cropRaw.h ?? fallbackCrop.h ?? 1),
+        fitMode: fitRaw === 'contain' ? 'contain' : 'cover',
+      }
+    : {
+        ...fallbackCrop,
+        fitMode: fitRaw === 'contain' ? 'contain' : (fallbackCrop.fitMode ?? 'cover'),
+      };
+  const explicitEnabled = obj.cropEnabled ?? obj.crop_enabled;
+  const cropEnabled =
+    typeof explicitEnabled === 'boolean' ? explicitEnabled : !isFullCropRect(parsedCrop);
+  const rawVol = obj.volume;
+  const defaultVol = sourceId === 'primary' ? 1.0 : 0.0;
+  const volume =
+    rawVol != null && Number.isFinite(Number(rawVol))
+      ? Math.max(0, Math.min(2, Number(rawVol)))
+      : defaultVol;
+  const label = typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : null;
+  return {
+    sourceId,
+    cropEnabled,
+    crop: parsedCrop,
+    ...(label ? { label } : {}),
+    volume,
+  };
+}
+
+function syncSplitLayout(layout: SplitScreenLayout): SplitScreenLayout {
+  const topPanel = layout.topPanel ?? normalizeSplitPanel(null, layout.topCrop);
+  const bottomPanel = layout.bottomPanel ?? normalizeSplitPanel(null, layout.bottomCrop);
+  const effectiveCrop = (panel: SplitScreenPanel): VideoCropRect =>
+    panel.cropEnabled
+      ? { ...panel.crop }
+      : { x: 0, y: 0, w: 1, h: 1, fitMode: panel.crop.fitMode ?? 'contain' };
+  return {
+    ...layout,
+    topRatio: Math.max(0.25, Math.min(0.75, Number(layout.topRatio ?? 0.5))),
+    topPanel,
+    bottomPanel,
+    topCrop: effectiveCrop(topPanel),
+    bottomCrop: effectiveCrop(bottomPanel),
+  };
 }
 
 function createEmptyProject(): ProjectState {
@@ -312,6 +462,7 @@ function createEmptyProject(): ProjectState {
       heatmap: [],
       audioPeaks: [],
     },
+    secondaryVideos: [],
     workspaceState: {
       playheadPosition: 0,
       selectedClipIds: [],
@@ -321,6 +472,8 @@ function createEmptyProject(): ProjectState {
       overlayText: null,
       overlayStyle: { ...DEFAULT_OVERLAY_STYLE },
       crop: null,
+      timedCrops: [],
+      splitScreen: null,
     },
     tracks: {
       clips: [],
@@ -338,6 +491,9 @@ function createEmptyProject(): ProjectState {
       highlightColor: '#FACC15',
       position: 'bottom',
       isBold: true,
+      posX: null,
+      posY: null,
+      maxWordsPerLine: 4,
     },
   };
 }
@@ -395,6 +551,8 @@ export interface EditorStoreState {
   transcript: CachedTranscript | null;
   isPlaying: boolean;
   isIngesting: boolean;
+  isAutoCaptioning: boolean;
+  isRemovingPauses: boolean;
   isAiThinking: boolean;
   timelineZoom: number;
   aiMessages: AiChatMessage[];
@@ -408,6 +566,7 @@ export interface EditorStoreState {
   drawColor: string;
   drawStrokeWidth: number;
   isCropMode: boolean;
+  editingSplitPanel: 'top' | 'bottom' | null;
   selectedZoomId: string | null;
   selectedDrawingId: string | null;
   selectedSfxId: string | null;
@@ -428,6 +587,7 @@ export interface EditorStoreState {
   setDrawColor: (color: string) => void;
   setDrawStrokeWidth: (width: number) => void;
   setIsCropMode: (val: boolean) => void;
+  setEditingSplitPanel: (panel: 'top' | 'bottom' | null) => void;
   setSelectedZoomId: (id: string | null) => void;
   setSelectedDrawingId: (id: string | null) => void;
   setSelectedSfxId: (id: string | null) => void;
@@ -460,7 +620,12 @@ export interface EditorStoreState {
     start: number,
     end: number,
     text: string,
-    kind?: 'subtitle' | 'intro_hook',
+    kind?: 'subtitle' | 'intro_hook' | 'commentary' | 'speech',
+    options?: {
+      position?: CaptionPosition | null;
+      posX?: number | null;
+      posY?: number | null;
+    },
   ) => void;
   delete_caption: (caption_id: string) => void;
   combine_captions: (caption_id_1: string, caption_id_2: string) => void;
@@ -501,6 +666,21 @@ export interface EditorStoreState {
   split_audio_at: (timestamp: number) => void;
   set_video_crop: (crop: VideoCropRect | null) => void;
   reset_video_crop: () => void;
+  set_split_screen: (layout: SplitScreenLayout | null) => void;
+  update_split_panel: (
+    panel: 'top' | 'bottom',
+    patch: Partial<Omit<SplitScreenPanel, 'crop'>> & {
+      crop?: Partial<VideoCropRect>;
+      topRatio?: number;
+    },
+  ) => void;
+  swap_split_panels: () => void;
+  add_secondary_video: (video: SecondaryVideo) => void;
+  remove_secondary_video: (videoId: string) => void;
+  uploadSecondaryVideo: (file: File) => Promise<SecondaryVideo | null>;
+  set_timed_crops: (crops: VideoCropRect[]) => void;
+  add_timed_crop: (crop: VideoCropRect) => void;
+  remove_timed_crop: (index: number) => void;
 
   // AI Tool Dispatcher
   applyAiToolCalls: (
@@ -515,10 +695,19 @@ export interface EditorStoreState {
   fetchModelStatus: () => Promise<void>;
   forceRefreshModels: () => Promise<void>;
   fetchSfxLibrary: () => Promise<void>;
-  uploadSfxFiles: (files: FileList | File[], tags?: string[]) => Promise<SfxAsset[]>;
+  uploadSfxFiles: (
+    files: FileList | File[],
+    tags?: string[],
+    description?: string,
+  ) => Promise<SfxAsset[]>;
   updateSfxAssetMeta: (
     sfxId: string,
-    patch: { name?: string; tags?: string[]; description?: string },
+    patch: {
+      name?: string;
+      tags?: string[];
+      description?: string;
+      use_case?: string;
+    },
   ) => Promise<void>;
   deleteSfxAssetFromLibrary: (sfxId: string) => Promise<void>;
 }
@@ -530,6 +719,8 @@ export const useEditorStore = create<EditorStoreState>()(
       transcript: null,
       isPlaying: false,
       isIngesting: false,
+      isAutoCaptioning: false,
+      isRemovingPauses: false,
       isAiThinking: false,
       timelineZoom: 14, // pixels per second
       aiMessages: [
@@ -550,6 +741,7 @@ export const useEditorStore = create<EditorStoreState>()(
       drawColor: '#EF4444',
       drawStrokeWidth: 6,
       isCropMode: false,
+      editingSplitPanel: null,
       selectedZoomId: null,
       selectedDrawingId: null,
       selectedSfxId: null,
@@ -571,7 +763,12 @@ export const useEditorStore = create<EditorStoreState>()(
       setIsCropMode: (val) =>
         set((state) => ({
           isCropMode: val,
-          ...(val ? { activeDrawTool: null, isPlaying: false } : { isPlaying: state.isPlaying }),
+          ...(val ? { editingSplitPanel: null, activeDrawTool: null, isPlaying: false } : { isPlaying: state.isPlaying }),
+        })),
+      setEditingSplitPanel: (panel) =>
+        set((state) => ({
+          editingSplitPanel: panel,
+          ...(panel ? { isCropMode: false, activeDrawTool: null, isPlaying: false } : { isPlaying: state.isPlaying }),
         })),
       setSelectedZoomId: (id) =>
         set((state) => ({
@@ -815,6 +1012,8 @@ export const useEditorStore = create<EditorStoreState>()(
                   ...(project.workspaceState?.overlayStyle ?? {}),
                 },
                 crop: project.workspaceState?.crop ?? null,
+                timedCrops: project.workspaceState?.timedCrops ?? [],
+                splitScreen: project.workspaceState?.splitScreen ?? null,
               },
               captionStyle: {
                 ...base.captionStyle,
@@ -830,6 +1029,7 @@ export const useEditorStore = create<EditorStoreState>()(
               },
             },
             transcript,
+            aiActionLog: [],
             isPlaying: false,
             isCropMode: false,
             activeDrawTool: null,
@@ -888,6 +1088,14 @@ export const useEditorStore = create<EditorStoreState>()(
           const curCrop = state.project.workspaceState.crop;
           const nextCrop =
             curCrop && curCrop.start != null && curCrop.end != null ? null : (curCrop ?? null);
+          const nextTimedCrops = (state.project.workspaceState.timedCrops ?? []).filter(
+            (tc) => tc.start == null || tc.end == null,
+          );
+          const curSplit = state.project.workspaceState.splitScreen;
+          const nextSplit =
+            curSplit && curSplit.start != null && curSplit.end != null
+              ? null
+              : (curSplit ?? null);
           return {
             selectedZoomId: null,
             selectedDrawingId: null,
@@ -900,6 +1108,8 @@ export const useEditorStore = create<EditorStoreState>()(
                 playheadPosition: 0,
                 selectedClipIds: [nextClips[0].id],
                 crop: nextCrop,
+                timedCrops: nextTimedCrops,
+                splitScreen: nextSplit,
               },
               tracks: {
                 ...state.project.tracks,
@@ -938,6 +1148,8 @@ export const useEditorStore = create<EditorStoreState>()(
             nextClips,
             state.project.tracks,
             state.project.workspaceState.crop,
+            state.project.workspaceState.timedCrops,
+            state.project.workspaceState.splitScreen,
           );
           return {
             project: {
@@ -949,6 +1161,8 @@ export const useEditorStore = create<EditorStoreState>()(
                   totalDur,
                 ),
                 crop: remapped.crop,
+                timedCrops: remapped.timedCrops,
+                splitScreen: remapped.splitScreen,
               },
               tracks: {
                 ...state.project.tracks,
@@ -1053,6 +1267,8 @@ export const useEditorStore = create<EditorStoreState>()(
             remaining,
             state.project.tracks,
             state.project.workspaceState.crop,
+            state.project.workspaceState.timedCrops,
+            state.project.workspaceState.splitScreen,
           );
           return {
             project: {
@@ -1067,6 +1283,8 @@ export const useEditorStore = create<EditorStoreState>()(
                   (id) => !idSet.has(id),
                 ),
                 crop: remapped.crop,
+                timedCrops: remapped.timedCrops,
+                splitScreen: remapped.splitScreen,
               },
               tracks: {
                 ...state.project.tracks,
@@ -1159,6 +1377,8 @@ export const useEditorStore = create<EditorStoreState>()(
             nextClips,
             state.project.tracks,
             state.project.workspaceState.crop,
+            state.project.workspaceState.timedCrops,
+            state.project.workspaceState.splitScreen,
           );
 
           return {
@@ -1167,6 +1387,8 @@ export const useEditorStore = create<EditorStoreState>()(
               workspaceState: {
                 ...state.project.workspaceState,
                 crop: remapped.crop,
+                timedCrops: remapped.timedCrops,
+                splitScreen: remapped.splitScreen,
               },
               tracks: {
                 ...state.project.tracks,
@@ -1261,6 +1483,8 @@ export const useEditorStore = create<EditorStoreState>()(
             recalculated,
             state.project.tracks,
             state.project.workspaceState.crop,
+            state.project.workspaceState.timedCrops,
+            state.project.workspaceState.splitScreen,
           );
           return {
             project: {
@@ -1276,6 +1500,8 @@ export const useEditorStore = create<EditorStoreState>()(
                     survivingClipIds.has(id),
                   ),
                 crop: remapped.crop,
+                timedCrops: remapped.timedCrops,
+                splitScreen: remapped.splitScreen,
               },
               tracks: {
                 ...state.project.tracks,
@@ -1386,7 +1612,7 @@ export const useEditorStore = create<EditorStoreState>()(
         }),
 
       // 9. add_caption
-      add_caption: (start, end, text, kind = 'subtitle') =>
+      add_caption: (start, end, text, kind = 'subtitle', options) =>
         set((state) => {
           if (!Number.isFinite(start) || !Number.isFinite(end)) return state;
           const s = Math.max(0, Number(start.toFixed(3)));
@@ -1396,13 +1622,23 @@ export const useEditorStore = create<EditorStoreState>()(
             .split(/\s+/)
             .filter(Boolean);
           const perWord = (e - s) / Math.max(1, words.length);
+          const isCommentary = kind === 'commentary';
+          const resolvedCaptionKind: CaptionItem['captionKind'] = isCommentary
+            ? 'commentary'
+            : kind === 'intro_hook'
+              ? 'intro_hook'
+              : 'subtitle';
           const newCap: CaptionItem = {
             id: makeId('cap'),
             start: s,
             end: e,
             text: text.trim(),
             isManuallyEdited: true,
-            captionKind: kind,
+            captionKind: resolvedCaptionKind,
+            kind: isCommentary ? 'commentary' : 'speech',
+            ...(options?.position ? { position: options.position } : {}),
+            ...(options?.posX != null ? { posX: options.posX } : {}),
+            ...(options?.posY != null ? { posY: options.posY } : {}),
             highlightedWords: [],
             words: words.map((w, idx) => ({
               word: w,
@@ -1663,6 +1899,45 @@ export const useEditorStore = create<EditorStoreState>()(
           )
             ? (mappedPos as CaptionPosition)
             : cur.position;
+          const hasExplicitPos =
+            'pos_x' in rawArgs ||
+            'posX' in rawArgs ||
+            'pos_y' in rawArgs ||
+            'posY' in rawArgs;
+          const rawPosX = rawArgs.pos_x ?? rawArgs.posX;
+          const rawPosY = rawArgs.pos_y ?? rawArgs.posY;
+          let nextPosX: number | null | undefined = cur.posX ?? null;
+          let nextPosY: number | null | undefined = cur.posY ?? null;
+
+          if ('pos_x' in rawArgs || 'posX' in rawArgs) {
+            if (rawPosX === null) {
+              nextPosX = null;
+            } else if (typeof rawPosX === 'number' && Number.isFinite(rawPosX)) {
+              nextPosX = Math.max(0.08, Math.min(0.92, Number(rawPosX.toFixed(4))));
+            }
+          }
+          if ('pos_y' in rawArgs || 'posY' in rawArgs) {
+            if (rawPosY === null) {
+              nextPosY = null;
+            } else if (typeof rawPosY === 'number' && Number.isFinite(rawPosY)) {
+              nextPosY = Math.max(0.06, Math.min(0.94, Number(rawPosY.toFixed(4))));
+            }
+          }
+          if ('position' in rawArgs && !hasExplicitPos) {
+            nextPosX = null;
+            nextPosY = null;
+          }
+
+          const rawMaxWords = Number(
+            rawArgs.max_words_per_line ??
+              rawArgs.maxWordsPerLine ??
+              cur.maxWordsPerLine ??
+              4,
+          );
+          const nextMaxWords = Number.isFinite(rawMaxWords)
+            ? Math.max(2, Math.min(8, Math.round(rawMaxWords)))
+            : (cur.maxWordsPerLine ?? 4);
+
           return {
             project: {
               ...state.project,
@@ -1681,6 +1956,9 @@ export const useEditorStore = create<EditorStoreState>()(
                   typeof (rawArgs.is_bold ?? rawArgs.isBold) === 'boolean'
                     ? Boolean(rawArgs.is_bold ?? rawArgs.isBold)
                     : cur.isBold,
+                posX: nextPosX,
+                posY: nextPosY,
+                maxWordsPerLine: nextMaxWords,
               },
             },
           };
@@ -1688,15 +1966,50 @@ export const useEditorStore = create<EditorStoreState>()(
 
       // 13. change_video_format
       change_video_format: (aspect_ratio) =>
-        set((state) => ({
-          project: {
-            ...state.project,
-            workspaceState: {
-              ...state.project.workspaceState,
-              targetAspectRatio: aspect_ratio,
+        set((state) => {
+          const prevWs = state.project.workspaceState;
+          if (prevWs.targetAspectRatio === aspect_ratio) return state;
+          const prevBaseCrop =
+            prevWs.crop && prevWs.crop.start == null && prevWs.crop.end == null
+              ? prevWs.crop
+              : null;
+          const prevBaseSplit =
+            prevWs.splitScreen?.enabled &&
+            prevWs.splitScreen.start == null &&
+            prevWs.splitScreen.end == null
+              ? prevWs.splitScreen
+              : null;
+          const nextDrawings = transformDrawingsForLayoutChange(
+            state.project.tracks.drawings ?? [],
+            {
+              aspectRatio: prevWs.targetAspectRatio,
+              sourceWidth: state.project.sourceVideo.width,
+              sourceHeight: state.project.sourceVideo.height,
+              crop: prevBaseCrop,
+              splitScreen: prevBaseSplit,
             },
-          },
-        })),
+            {
+              aspectRatio: aspect_ratio,
+              sourceWidth: state.project.sourceVideo.width,
+              sourceHeight: state.project.sourceVideo.height,
+              crop: prevBaseCrop,
+              splitScreen: prevBaseSplit,
+            },
+          );
+          return {
+            project: {
+              ...state.project,
+              workspaceState: {
+                ...prevWs,
+                targetAspectRatio: aspect_ratio,
+              },
+              tracks: {
+                ...state.project.tracks,
+                drawings: nextDrawings,
+              },
+            },
+          };
+        }),
 
       // 14. Speed controls
       set_clip_speed: (clip_id, speed) =>
@@ -1714,6 +2027,8 @@ export const useEditorStore = create<EditorStoreState>()(
             nextClips,
             state.project.tracks,
             state.project.workspaceState.crop,
+            state.project.workspaceState.timedCrops,
+            state.project.workspaceState.splitScreen,
           );
           return {
             project: {
@@ -1725,6 +2040,8 @@ export const useEditorStore = create<EditorStoreState>()(
                   totalDur,
                 ),
                 crop: remapped.crop,
+                timedCrops: remapped.timedCrops,
+                splitScreen: remapped.splitScreen,
               },
               tracks: {
                 ...state.project.tracks,
@@ -1806,6 +2123,8 @@ export const useEditorStore = create<EditorStoreState>()(
             recalculated,
             state.project.tracks,
             state.project.workspaceState.crop,
+            state.project.workspaceState.timedCrops,
+            state.project.workspaceState.splitScreen,
           );
 
           return {
@@ -1822,6 +2141,8 @@ export const useEditorStore = create<EditorStoreState>()(
                     ? selectedNewIds
                     : state.project.workspaceState.selectedClipIds,
                 crop: remapped.crop,
+                timedCrops: remapped.timedCrops,
+                splitScreen: remapped.splitScreen,
               },
               tracks: {
                 ...state.project.tracks,
@@ -2330,16 +2651,51 @@ export const useEditorStore = create<EditorStoreState>()(
           };
         }),
 
-      // 19. Source video crop rectangle
+      // 19. Source video crop rectangle & split-screen layout
       set_video_crop: (crop) =>
         set((state) => {
+          const prevWs = state.project.workspaceState;
+          const prevBaseCrop =
+            prevWs.crop && prevWs.crop.start == null && prevWs.crop.end == null
+              ? prevWs.crop
+              : null;
+          const prevBaseSplit =
+            prevWs.splitScreen?.enabled &&
+            prevWs.splitScreen.start == null &&
+            prevWs.splitScreen.end == null
+              ? prevWs.splitScreen
+              : null;
           if (!crop) {
+            const nextDrawings =
+              prevBaseCrop && !prevBaseSplit
+                ? transformDrawingsForLayoutChange(
+                    state.project.tracks.drawings ?? [],
+                    {
+                      aspectRatio: prevWs.targetAspectRatio,
+                      sourceWidth: state.project.sourceVideo.width,
+                      sourceHeight: state.project.sourceVideo.height,
+                      crop: prevBaseCrop,
+                      splitScreen: null,
+                    },
+                    {
+                      aspectRatio: prevWs.targetAspectRatio,
+                      sourceWidth: state.project.sourceVideo.width,
+                      sourceHeight: state.project.sourceVideo.height,
+                      crop: null,
+                      splitScreen: null,
+                    },
+                  )
+                : (state.project.tracks.drawings ?? []);
             return {
               project: {
                 ...state.project,
                 workspaceState: {
-                  ...state.project.workspaceState,
+                  ...prevWs,
                   crop: null,
+                },
+                tracks: {
+                  ...state.project.tracks,
+                  drawings: nextDrawings,
                 },
               },
             };
@@ -2360,7 +2716,9 @@ export const useEditorStore = create<EditorStoreState>()(
           const y = Math.max(0, Math.min(0.9, Number(rawY.toFixed(4))));
           const w = Math.max(0.1, Math.min(1 - x, Number(rawW.toFixed(4))));
           const h = Math.max(0.1, Math.min(1 - y, Number(rawH.toFixed(4))));
-          const isFullFrame = x <= 0.005 && y <= 0.005 && w >= 0.99 && h >= 0.99;
+          const fitMode = crop.fitMode === 'cover' ? 'cover' : 'contain';
+          const isFullFrame =
+            x <= 0.005 && y <= 0.005 && w >= 0.99 && h >= 0.99 && fitMode === 'contain';
           const hasTimeWindow =
             crop.start != null &&
             crop.end != null &&
@@ -2375,28 +2733,343 @@ export const useEditorStore = create<EditorStoreState>()(
                   y,
                   w,
                   h,
+                  fitMode,
                   start: Math.max(0, Number(Number(crop.start).toFixed(2))),
                   end: Math.max(0.2, Number(Number(crop.end).toFixed(2))),
                 }
-              : { x, y, w, h };
+              : { x, y, w, h, fitMode };
+          const nextBaseCrop =
+            nextCrop && nextCrop.start == null && nextCrop.end == null ? nextCrop : null;
+          const baseChanged =
+            !prevBaseSplit &&
+            (prevBaseCrop?.x !== nextBaseCrop?.x ||
+              prevBaseCrop?.y !== nextBaseCrop?.y ||
+              prevBaseCrop?.w !== nextBaseCrop?.w ||
+              prevBaseCrop?.h !== nextBaseCrop?.h ||
+              prevBaseCrop?.fitMode !== nextBaseCrop?.fitMode);
+          const nextDrawings = baseChanged
+            ? transformDrawingsForLayoutChange(
+                state.project.tracks.drawings ?? [],
+                {
+                  aspectRatio: prevWs.targetAspectRatio,
+                  sourceWidth: state.project.sourceVideo.width,
+                  sourceHeight: state.project.sourceVideo.height,
+                  crop: prevBaseCrop,
+                  splitScreen: null,
+                },
+                {
+                  aspectRatio: prevWs.targetAspectRatio,
+                  sourceWidth: state.project.sourceVideo.width,
+                  sourceHeight: state.project.sourceVideo.height,
+                  crop: nextBaseCrop,
+                  splitScreen: null,
+                },
+              )
+            : (state.project.tracks.drawings ?? []);
           return {
             project: {
               ...state.project,
               workspaceState: {
-                ...state.project.workspaceState,
+                ...prevWs,
                 crop: nextCrop,
+              },
+              tracks: {
+                ...state.project.tracks,
+                drawings: nextDrawings,
               },
             },
           };
         }),
 
       reset_video_crop: () =>
+        set((state) => {
+          const prevWs = state.project.workspaceState;
+          const prevBaseCrop =
+            prevWs.crop && prevWs.crop.start == null && prevWs.crop.end == null
+              ? prevWs.crop
+              : null;
+          const prevBaseSplit =
+            prevWs.splitScreen?.enabled &&
+            prevWs.splitScreen.start == null &&
+            prevWs.splitScreen.end == null
+              ? prevWs.splitScreen
+              : null;
+          const nextDrawings =
+            prevBaseCrop && !prevBaseSplit
+              ? transformDrawingsForLayoutChange(
+                  state.project.tracks.drawings ?? [],
+                  {
+                    aspectRatio: prevWs.targetAspectRatio,
+                    sourceWidth: state.project.sourceVideo.width,
+                    sourceHeight: state.project.sourceVideo.height,
+                    crop: prevBaseCrop,
+                    splitScreen: null,
+                  },
+                  {
+                    aspectRatio: prevWs.targetAspectRatio,
+                    sourceWidth: state.project.sourceVideo.width,
+                    sourceHeight: state.project.sourceVideo.height,
+                    crop: null,
+                    splitScreen: null,
+                  },
+                )
+              : (state.project.tracks.drawings ?? []);
+          return {
+            project: {
+              ...state.project,
+              workspaceState: {
+                ...prevWs,
+                crop: null,
+              },
+              tracks: {
+                ...state.project.tracks,
+                drawings: nextDrawings,
+              },
+            },
+          };
+        }),
+
+      set_split_screen: (layout) =>
+        set((state) => {
+          const syncedLayout = layout ? syncSplitLayout(layout) : null;
+          const prevWs = state.project.workspaceState;
+          const prevBaseCrop =
+            prevWs.crop && prevWs.crop.start == null && prevWs.crop.end == null
+              ? prevWs.crop
+              : null;
+          const prevBaseSplit =
+            prevWs.splitScreen?.enabled &&
+            prevWs.splitScreen.start == null &&
+            prevWs.splitScreen.end == null
+              ? prevWs.splitScreen
+              : null;
+          const nextBaseSplit =
+            syncedLayout?.enabled && syncedLayout.start == null && syncedLayout.end == null
+              ? syncedLayout
+              : null;
+          const nextDrawings =
+            prevBaseSplit !== nextBaseSplit
+              ? transformDrawingsForLayoutChange(
+                  state.project.tracks.drawings ?? [],
+                  {
+                    aspectRatio: prevWs.targetAspectRatio,
+                    sourceWidth: state.project.sourceVideo.width,
+                    sourceHeight: state.project.sourceVideo.height,
+                    crop: prevBaseCrop,
+                    splitScreen: prevBaseSplit,
+                  },
+                  {
+                    aspectRatio: prevWs.targetAspectRatio,
+                    sourceWidth: state.project.sourceVideo.width,
+                    sourceHeight: state.project.sourceVideo.height,
+                    crop: prevBaseCrop,
+                    splitScreen: nextBaseSplit,
+                  },
+                )
+              : (state.project.tracks.drawings ?? []);
+          return {
+            editingSplitPanel: syncedLayout?.enabled ? state.editingSplitPanel : null,
+            project: {
+              ...state.project,
+              workspaceState: {
+                ...prevWs,
+                splitScreen: syncedLayout,
+              },
+              tracks: {
+                ...state.project.tracks,
+                drawings: nextDrawings,
+              },
+            },
+          };
+        }),
+
+      update_split_panel: (panel, patch) => {
+        const curWs = get().project.workspaceState;
+        const base: SplitScreenLayout = curWs.splitScreen
+          ? syncSplitLayout(curWs.splitScreen)
+          : syncSplitLayout({
+              enabled: true,
+              mode: 'vertical_stack',
+              topRatio: 0.5,
+              topCrop: { x: 0, y: 0, w: 1, h: 1, fitMode: 'contain' },
+              bottomCrop: { x: 0, y: 0, w: 1, h: 1, fitMode: 'contain' },
+              topPanel: {
+                sourceId: 'primary',
+                cropEnabled: false,
+                crop: { x: 0, y: 0, w: 1, h: 1, fitMode: 'contain' },
+                volume: 1.0,
+              },
+              bottomPanel: {
+                sourceId: 'primary',
+                cropEnabled: false,
+                crop: { x: 0, y: 0, w: 1, h: 1, fitMode: 'contain' },
+                volume: 1.0,
+              },
+            });
+
+        const curPanel =
+          panel === 'top'
+            ? (base.topPanel ?? normalizeSplitPanel(null, base.topCrop))
+            : (base.bottomPanel ?? normalizeSplitPanel(null, base.bottomCrop));
+
+        const nextSourceId = patch.sourceId ?? curPanel.sourceId;
+        const nextCrop: VideoCropRect = patch.crop
+          ? {
+              ...curPanel.crop,
+              ...patch.crop,
+              fitMode: patch.crop.fitMode ?? curPanel.crop.fitMode ?? 'cover',
+            }
+          : { ...curPanel.crop };
+
+        const defaultVolForSource =
+          nextSourceId !== curPanel.sourceId
+            ? nextSourceId === 'primary'
+              ? 1.0
+              : 0.0
+            : curPanel.volume;
+
+        const nextPanel: SplitScreenPanel = {
+          ...curPanel,
+          ...(patch.sourceId !== undefined ? { sourceId: nextSourceId } : {}),
+          ...(patch.cropEnabled !== undefined ? { cropEnabled: patch.cropEnabled } : {}),
+          crop: nextCrop,
+          ...(patch.label !== undefined ? { label: patch.label } : {}),
+          volume:
+            patch.volume !== undefined
+              ? Math.max(0, Math.min(2, Number(patch.volume)))
+              : defaultVolForSource,
+        };
+
+        const nextLayout: SplitScreenLayout = syncSplitLayout({
+          ...base,
+          enabled: true,
+          ...(patch.topRatio !== undefined
+            ? { topRatio: Math.max(0.25, Math.min(0.75, Number(patch.topRatio))) }
+            : {}),
+          ...(panel === 'top' ? { topPanel: nextPanel } : { bottomPanel: nextPanel }),
+        });
+        get().set_split_screen(nextLayout);
+      },
+
+      swap_split_panels: () => {
+        const cur = get().project.workspaceState.splitScreen;
+        if (!cur) return;
+        const synced = syncSplitLayout(cur);
+        get().set_split_screen(
+          syncSplitLayout({
+            ...synced,
+            topPanel: synced.bottomPanel,
+            bottomPanel: synced.topPanel,
+            topCrop: synced.bottomCrop,
+            bottomCrop: synced.topCrop,
+          }),
+        );
+      },
+
+      add_secondary_video: (video) =>
+        set((state) => {
+          const existing = state.project.secondaryVideos ?? [];
+          const filtered = existing.filter((v) => v.id !== video.id);
+          return {
+            project: {
+              ...state.project,
+              secondaryVideos: [...filtered, video],
+            },
+          };
+        }),
+
+      remove_secondary_video: (videoId) => {
+        set((state) => {
+          const remaining = (state.project.secondaryVideos ?? []).filter(
+            (v) => v.id !== videoId,
+          );
+          const ss = state.project.workspaceState.splitScreen;
+          let nextSplit = ss;
+          if (ss) {
+            const synced = syncSplitLayout(ss);
+            const resetIfMatch = (p: SplitScreenPanel): SplitScreenPanel =>
+              p.sourceId === videoId ? { ...p, sourceId: 'primary', volume: 1.0 } : p;
+            nextSplit = syncSplitLayout({
+              ...synced,
+              topPanel: synced.topPanel ? resetIfMatch(synced.topPanel) : undefined,
+              bottomPanel: synced.bottomPanel ? resetIfMatch(synced.bottomPanel) : undefined,
+            });
+          }
+          return {
+            project: {
+              ...state.project,
+              secondaryVideos: remaining,
+              workspaceState: {
+                ...state.project.workspaceState,
+                splitScreen: nextSplit,
+              },
+            },
+          };
+        });
+        fetch(`${API_BASE}/api/media/secondary/${encodeURIComponent(videoId)}`, {
+          method: 'DELETE',
+        }).catch(() => {});
+      },
+
+      uploadSecondaryVideo: async (file) => {
+        try {
+          const fd = new FormData();
+          fd.append('file', file);
+          fd.append('name', file.name.replace(/\.[^.]+$/, '') || 'Secondary Video');
+          const resp = await fetch(`${API_BASE}/api/media/upload-secondary`, {
+            method: 'POST',
+            body: fd,
+          });
+          if (!resp.ok) {
+            const err = await resp.json().catch(() => ({ detail: resp.statusText }));
+            set({ statusBanner: err.detail || `Failed uploading ${file.name}` });
+            return null;
+          }
+          const data = await resp.json();
+          if (!data.video) return null;
+          const video = data.video as SecondaryVideo;
+          get().add_secondary_video(video);
+          set({ statusBanner: `Added secondary video "${video.name}".` });
+          return video;
+        } catch (err) {
+          set({
+            statusBanner: `Secondary video upload error: ${err instanceof Error ? err.message : String(err)}`,
+          });
+          return null;
+        }
+      },
+
+      set_timed_crops: (crops) =>
         set((state) => ({
           project: {
             ...state.project,
             workspaceState: {
               ...state.project.workspaceState,
-              crop: null,
+              timedCrops: crops,
+            },
+          },
+        })),
+
+      add_timed_crop: (crop) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            workspaceState: {
+              ...state.project.workspaceState,
+              timedCrops: [...(state.project.workspaceState.timedCrops ?? []), crop],
+            },
+          },
+        })),
+
+      remove_timed_crop: (index) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            workspaceState: {
+              ...state.project.workspaceState,
+              timedCrops: (state.project.workspaceState.timedCrops ?? []).filter(
+                (_, idx) => idx !== index,
+              ),
             },
           },
         })),
@@ -2480,18 +3153,50 @@ export const useEditorStore = create<EditorStoreState>()(
                 break;
               }
               case 'add_caption': {
-                const capKind =
-                  args.kind === 'intro_hook' || args.caption_kind === 'intro_hook'
-                    ? 'intro_hook'
-                    : 'subtitle';
+                const rawKind = String(
+                  args.kind ?? args.caption_kind ?? 'subtitle',
+                ).toLowerCase();
+                const capKind: 'subtitle' | 'intro_hook' | 'commentary' =
+                  rawKind === 'commentary'
+                    ? 'commentary'
+                    : rawKind === 'intro_hook'
+                      ? 'intro_hook'
+                      : 'subtitle';
+                const capPos =
+                  args.position === 'top' ||
+                  args.position === 'middle' ||
+                  args.position === 'bottom'
+                    ? args.position
+                    : undefined;
+                const capPosX =
+                  args.pos_x != null
+                    ? Number(args.pos_x)
+                    : args.posX != null
+                      ? Number(args.posX)
+                      : undefined;
+                const capPosY =
+                  args.pos_y != null
+                    ? Number(args.pos_y)
+                    : args.posY != null
+                      ? Number(args.posY)
+                      : undefined;
                 store.add_caption(
                   Number(args.start),
                   Number(args.end),
                   String(args.text || ''),
                   capKind,
+                  {
+                    position: capPos,
+                    posX: Number.isFinite(capPosX) ? capPosX : undefined,
+                    posY: Number.isFinite(capPosY) ? capPosY : undefined,
+                  },
                 );
                 summary =
-                  capKind === 'intro_hook' ? 'Added intro hook caption' : 'Added caption';
+                  capKind === 'commentary'
+                    ? 'Added commentary caption'
+                    : capKind === 'intro_hook'
+                      ? 'Added intro hook caption'
+                      : 'Added caption';
                 break;
               }
               case 'delete_caption': {
@@ -2540,7 +3245,13 @@ export const useEditorStore = create<EditorStoreState>()(
                 break;
               }
               case 'change_video_format': {
-                const ratio = (args.aspect_ratio as AspectRatio) || '16:9';
+                const rawRatio = String(
+                  args.aspect_ratio ?? args.aspectRatio ?? '',
+                ).trim();
+                const ratio: AspectRatio =
+                  rawRatio === '9:16' || rawRatio === '1:1' || rawRatio === '16:9'
+                    ? rawRatio
+                    : '16:9';
                 store.change_video_format(ratio);
                 summary = `Changed format to ${ratio}`;
                 break;
@@ -2771,8 +3482,18 @@ export const useEditorStore = create<EditorStoreState>()(
                   args.end != null && Number.isFinite(Number(args.end))
                     ? Number(args.end)
                     : undefined;
-                store.set_video_crop({ x, y, w, h, start, end });
+                const rawFit = args.fit_mode ?? args.fitMode;
                 const isReset = x <= 0.005 && y <= 0.005 && w >= 0.99 && h >= 0.99;
+                const targetAspect = store.project.workspaceState.targetAspectRatio;
+                const fitMode =
+                  rawFit === 'cover'
+                    ? 'cover'
+                    : rawFit === 'contain'
+                      ? 'contain'
+                      : !isReset && (targetAspect === '9:16' || targetAspect === '1:1')
+                        ? 'cover'
+                        : 'contain';
+                store.set_video_crop({ x, y, w, h, start, end, fitMode });
                 if (!isReset && start !== undefined && end !== undefined && end > start) {
                   store.setPlayheadPosition(start);
                 }
@@ -2781,6 +3502,130 @@ export const useEditorStore = create<EditorStoreState>()(
                   : start !== undefined && end !== undefined && end > start
                     ? `Cropped frame (${Math.round(w * 100)}% x ${Math.round(h * 100)}% from ${start.toFixed(1)}s to ${end.toFixed(1)}s)`
                     : `Cropped frame (${Math.round(w * 100)}% x ${Math.round(h * 100)}%)`;
+                break;
+              }
+              case 'set_split_screen': {
+                const enabled = args.enabled !== false;
+                const rawMode = String(args.mode ?? 'vertical_stack');
+                const mode: SplitScreenMode =
+                  rawMode === 'horizontal'
+                    ? 'horizontal'
+                    : rawMode === 'vertical'
+                      ? 'vertical'
+                      : 'vertical_stack';
+                const topRatio = Number(args.top_ratio ?? args.topRatio ?? 0.5);
+                const toCrop = (raw: unknown, fallbackY: number): VideoCropRect => {
+                  const obj =
+                    raw && typeof raw === 'object'
+                      ? (raw as Record<string, unknown>)
+                      : {};
+                  return {
+                    x: Number(obj.x ?? 0),
+                    y: Number(obj.y ?? fallbackY),
+                    w: Number(obj.w ?? 1),
+                    h: Number(obj.h ?? 0.5),
+                    fitMode:
+                      (obj.fit_mode ?? obj.fitMode) === 'contain' ? 'contain' : 'cover',
+                  };
+                };
+                const start =
+                  args.start != null && Number.isFinite(Number(args.start))
+                    ? Number(args.start)
+                    : undefined;
+                const end =
+                  args.end != null && Number.isFinite(Number(args.end))
+                    ? Number(args.end)
+                    : undefined;
+                const topCropFallback = toCrop(args.top_crop ?? args.topCrop, 0);
+                const bottomCropFallback = toCrop(args.bottom_crop ?? args.bottomCrop, 0.5);
+                const rawTopPanel = args.top_panel ?? args.topPanel;
+                const rawBottomPanel = args.bottom_panel ?? args.bottomPanel;
+                const topPanel = rawTopPanel
+                  ? normalizeSplitPanel(rawTopPanel, topCropFallback, 'primary')
+                  : normalizeSplitPanel(null, topCropFallback, 'primary');
+                const bottomPanel = rawBottomPanel
+                  ? normalizeSplitPanel(rawBottomPanel, bottomCropFallback, 'primary')
+                  : normalizeSplitPanel(null, bottomCropFallback, 'primary');
+                store.set_split_screen(
+                  enabled
+                    ? {
+                        enabled: true,
+                        mode,
+                        topRatio: Math.max(0.25, Math.min(0.75, Number.isFinite(topRatio) ? topRatio : 0.5)),
+                        topCrop: topPanel.cropEnabled
+                          ? topPanel.crop
+                          : { x: 0, y: 0, w: 1, h: 1, fitMode: topPanel.crop.fitMode ?? 'contain' },
+                        bottomCrop: bottomPanel.cropEnabled
+                          ? bottomPanel.crop
+                          : { x: 0, y: 0, w: 1, h: 1, fitMode: bottomPanel.crop.fitMode ?? 'contain' },
+                        topPanel,
+                        bottomPanel,
+                        start,
+                        end,
+                      }
+                    : null,
+                );
+                summary = enabled ? 'Configured 2-panel split-screen layout' : 'Disabled split-screen layout';
+                break;
+              }
+              case 'update_split_panel': {
+                const panel = String(args.panel ?? 'bottom').toLowerCase() === 'top' ? 'top' : 'bottom';
+                const rawCrop =
+                  args.crop && typeof args.crop === 'object'
+                    ? (args.crop as Record<string, unknown>)
+                    : null;
+                const fitModeArg = args.fit_mode ?? args.fitMode ?? rawCrop?.fit_mode ?? rawCrop?.fitMode;
+                const parsedCrop: Partial<VideoCropRect> | undefined = rawCrop
+                  ? {
+                      ...(rawCrop.x != null ? { x: Number(rawCrop.x) } : {}),
+                      ...(rawCrop.y != null ? { y: Number(rawCrop.y) } : {}),
+                      ...(rawCrop.w != null ? { w: Number(rawCrop.w) } : {}),
+                      ...(rawCrop.h != null ? { h: Number(rawCrop.h) } : {}),
+                      ...(fitModeArg ? { fitMode: fitModeArg === 'contain' ? 'contain' : 'cover' } : {}),
+                    }
+                  : fitModeArg
+                    ? { fitMode: fitModeArg === 'contain' ? 'contain' : 'cover' }
+                    : undefined;
+                const cropEnabledArg = args.crop_enabled ?? args.cropEnabled;
+                const sourceIdArg = args.source_id ?? args.sourceId;
+                const topRatioArg = args.top_ratio ?? args.topRatio;
+                store.update_split_panel(panel, {
+                  ...(sourceIdArg != null ? { sourceId: String(sourceIdArg) } : {}),
+                  ...(typeof cropEnabledArg === 'boolean' ? { cropEnabled: cropEnabledArg } : {}),
+                  ...(parsedCrop ? { crop: parsedCrop } : {}),
+                  ...(args.label != null ? { label: String(args.label) } : {}),
+                  ...(args.volume != null && Number.isFinite(Number(args.volume))
+                    ? { volume: Number(args.volume) }
+                    : {}),
+                  ...(topRatioArg != null && Number.isFinite(Number(topRatioArg))
+                    ? { topRatio: Number(topRatioArg) }
+                    : {}),
+                });
+                summary = `Updated ${panel} split-screen panel`;
+                break;
+              }
+              case 'set_timed_crops': {
+                const rawList = Array.isArray(args.crops) ? args.crops : [];
+                const parsedCrops: VideoCropRect[] = rawList
+                  .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+                  .map((item) => ({
+                    x: Number(item.x ?? 0),
+                    y: Number(item.y ?? 0),
+                    w: Number(item.w ?? 1),
+                    h: Number(item.h ?? 1),
+                    start:
+                      item.start != null && Number.isFinite(Number(item.start))
+                        ? Number(item.start)
+                        : undefined,
+                    end:
+                      item.end != null && Number.isFinite(Number(item.end))
+                        ? Number(item.end)
+                        : undefined,
+                    fitMode:
+                      (item.fit_mode ?? item.fitMode) === 'cover' ? 'cover' : 'contain',
+                  }));
+                store.set_timed_crops(parsedCrops);
+                summary = `Applied ${parsedCrops.length} timed crop region(s)`;
                 break;
               }
               case 'edit_video_audio': {
@@ -2918,10 +3763,24 @@ export const useEditorStore = create<EditorStoreState>()(
               typeof data.storage_saved_pct === 'number' ? data.storage_saved_pct : 0;
             nextBanner = `${campaignPrefix}Smart Clip Ingest complete: downloaded only ${clipDur.toFixed(1)}s (saved ~${savedPct}% storage).`;
           }
+          const baseEmpty = createEmptyProject();
           const loadedProject: ProjectState = {
+            ...baseEmpty,
             ...data.project,
+            sourceVideo: {
+              ...baseEmpty.sourceVideo,
+              ...(data.project.sourceVideo ?? {}),
+              heatmap: data.project.sourceVideo?.heatmap ?? [],
+              audioPeaks: data.project.sourceVideo?.audioPeaks ?? [],
+            },
             workspaceState: {
+              ...baseEmpty.workspaceState,
               ...data.project.workspaceState,
+              targetAspectRatio:
+                data.project?.workspaceState?.targetAspectRatio ?? '16:9',
+              crop: data.project?.workspaceState?.crop ?? null,
+              timedCrops: data.project?.workspaceState?.timedCrops ?? [],
+              splitScreen: data.project?.workspaceState?.splitScreen ?? null,
               activeCampaignId:
                 data.project?.workspaceState?.activeCampaignId ?? activeCampaign?.id ?? null,
               overlayText:
@@ -2955,6 +3814,7 @@ export const useEditorStore = create<EditorStoreState>()(
             project: loadedProject,
             transcript: data.transcript,
             aiMessages: newMessages,
+            aiActionLog: [],
             isPlaying: false,
             isCropMode: false,
             activeDrawTool: null,
@@ -2978,11 +3838,12 @@ export const useEditorStore = create<EditorStoreState>()(
       runAutoCaptions: async (startTime, endTime) => {
         const state = get();
         const reqProjectId = state.project.projectId;
-        if (state.transcript && state.transcript.words?.length) {
-          state.generate_auto_captions(startTime, endTime);
-          return;
-        }
+        set({ isAutoCaptioning: true });
         try {
+          if (state.transcript && state.transcript.words?.length) {
+            state.generate_auto_captions(startTime, endTime);
+            return;
+          }
           const resp = await fetch(`${API_BASE}/api/auto-captions`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -3004,6 +3865,8 @@ export const useEditorStore = create<EditorStoreState>()(
           get().setStatusBanner(
             `Auto captions error: ${err instanceof Error ? err.message : String(err)}`,
           );
+        } finally {
+          set({ isAutoCaptioning: false });
         }
       },
 
@@ -3011,6 +3874,7 @@ export const useEditorStore = create<EditorStoreState>()(
         const state = get();
         const reqProjectId = state.project.projectId;
         if (!reqProjectId || reqProjectId === 'proj_empty') return;
+        set({ isRemovingPauses: true });
         try {
           const resp = await fetch(`${API_BASE}/api/detect-pauses`, {
             method: 'POST',
@@ -3039,6 +3903,8 @@ export const useEditorStore = create<EditorStoreState>()(
           get().setStatusBanner(
             `Pause detection error: ${err instanceof Error ? err.message : String(err)}`,
           );
+        } finally {
+          set({ isRemovingPauses: false });
         }
       },
 
@@ -3057,7 +3923,7 @@ export const useEditorStore = create<EditorStoreState>()(
         }
       },
 
-      uploadSfxFiles: async (files, tags) => {
+      uploadSfxFiles: async (files, tags, description) => {
         const list = Array.from(files);
         if (list.length === 0) return [];
         set({ isLoadingSfx: true });
@@ -3068,6 +3934,10 @@ export const useEditorStore = create<EditorStoreState>()(
             fd.append('file', file);
             if (tags && tags.length > 0) {
               fd.append('tags', tags.join(','));
+            }
+            if (description && description.trim()) {
+              fd.append('description', description.trim());
+              fd.append('use_case', description.trim());
             }
             const resp = await fetch(`${API_BASE}/api/sfx/upload`, {
               method: 'POST',
@@ -3171,7 +4041,10 @@ export const useEditorStore = create<EditorStoreState>()(
           a.workspaceState.activeCampaignId === b.workspaceState.activeCampaignId &&
           a.workspaceState.overlayText === b.workspaceState.overlayText &&
           a.workspaceState.overlayStyle === b.workspaceState.overlayStyle &&
-          a.workspaceState.crop === b.workspaceState.crop
+          a.workspaceState.crop === b.workspaceState.crop &&
+          a.workspaceState.timedCrops === b.workspaceState.timedCrops &&
+          a.workspaceState.splitScreen === b.workspaceState.splitScreen &&
+          a.secondaryVideos === b.secondaryVideos
         );
       },
       limit: 50,
