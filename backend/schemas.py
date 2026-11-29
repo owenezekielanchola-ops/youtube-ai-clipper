@@ -1,5 +1,5 @@
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class WordTimestamp(BaseModel):
@@ -52,12 +52,18 @@ class DrawingPoint(BaseModel):
     y: float
 
 
+class DrawingKeyframe(BaseModel):
+    t: float
+    points: List[DrawingPoint] = Field(default_factory=list)
+
+
 class DrawingItem(BaseModel):
     id: str
     start: float
     end: float
     tool: Literal["freehand", "line", "arrow", "circle", "rect", "highlight"] = "arrow"
     points: List[DrawingPoint] = Field(default_factory=list)
+    keyframes: List[DrawingKeyframe] = Field(default_factory=list)
     color: str = "#EF4444"
     strokeWidth: int = 6
     opacity: float = 1.0
@@ -133,6 +139,14 @@ class TimeRange(BaseModel):
     end: float
 
 
+class CropKeyframe(BaseModel):
+    t: float
+    x: float
+    y: float
+    w: float
+    h: float
+
+
 class VideoCropRect(BaseModel):
     x: float = 0.0
     y: float = 0.0
@@ -141,6 +155,12 @@ class VideoCropRect(BaseModel):
     start: Optional[float] = None
     end: Optional[float] = None
     fitMode: Literal["contain", "cover"] = "contain"
+    keyframes: List[CropKeyframe] = Field(default_factory=list)
+
+    @field_validator("keyframes", mode="before")
+    @classmethod
+    def _coerce_none_keyframes(cls, v: Any) -> List[Any]:
+        return [] if v is None else v
 
 
 def _is_full_crop_rect(rect: VideoCropRect) -> bool:
@@ -834,6 +854,28 @@ SHARED_TOOLS_DEFINITIONS: List[Dict[str, Any]] = [
                             "required": ["x", "y"]
                         }
                     },
+                    "keyframes": {
+                        "type": "array",
+                        "description": "Optional animated keyframe trajectory [{t, points}] in timeline seconds so the drawing follows a moving target.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "t": {"type": "number"},
+                                "points": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "x": {"type": "number"},
+                                            "y": {"type": "number"}
+                                        },
+                                        "required": ["x", "y"]
+                                    }
+                                }
+                            },
+                            "required": ["t", "points"]
+                        }
+                    },
                     "color": {"type": "string", "description": "Hex color code such as #EF4444 or #FACC15."},
                     "stroke_width": {"type": "integer", "description": "Stroke width from 2 to 24."},
                     "opacity": {"type": "number", "description": "Opacity from 0.1 to 1.0."}
@@ -935,6 +977,21 @@ SHARED_TOOLS_DEFINITIONS: List[Dict[str, Any]] = [
                         "type": "string",
                         "enum": ["contain", "cover"],
                         "description": "Scaling fit mode inside canvas: 'cover' fills frame without bars, 'contain' preserves full cropped rectangle."
+                    },
+                    "keyframes": {
+                        "type": "array",
+                        "description": "Optional smooth tracking keyframes [{t, x, y, w, h}] in timeline seconds.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "t": {"type": "number"},
+                                "x": {"type": "number"},
+                                "y": {"type": "number"},
+                                "w": {"type": "number"},
+                                "h": {"type": "number"}
+                            },
+                            "required": ["t", "x", "y", "w", "h"]
+                        }
                     }
                 },
                 "required": ["x", "y", "w", "h"]
@@ -1082,7 +1139,21 @@ SHARED_TOOLS_DEFINITIONS: List[Dict[str, Any]] = [
                                 "h": {"type": "number"},
                                 "start": {"type": "number"},
                                 "end": {"type": "number"},
-                                "fit_mode": {"type": "string", "enum": ["contain", "cover"]}
+                                "fit_mode": {"type": "string", "enum": ["contain", "cover"]},
+                                "keyframes": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "t": {"type": "number"},
+                                            "x": {"type": "number"},
+                                            "y": {"type": "number"},
+                                            "w": {"type": "number"},
+                                            "h": {"type": "number"}
+                                        },
+                                        "required": ["t", "x", "y", "w", "h"]
+                                    }
+                                }
                             },
                             "required": ["x", "y", "w", "h", "start", "end"]
                         }

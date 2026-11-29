@@ -24,6 +24,7 @@ import { computePanelCropStyles, resolveCanvasDimensions } from '../utils/canvas
 import type {
   AudioEditItem,
   ClipItem,
+  DrawingItem,
   DrawingPoint,
   DrawingTool,
   OverlayPosition,
@@ -180,6 +181,86 @@ function computeActiveZoom(
     }
   }
   return { scale: 1, focusX: 0.5, focusY: 0.5 };
+}
+
+function interpolateCropAtTime(crop: VideoCropRect, t: number): VideoCropRect {
+  const rawKfs = crop.keyframes;
+  if (!rawKfs || rawKfs.length < 2) {
+    return crop;
+  }
+  let isSorted = true;
+  for (let i = 1; i < rawKfs.length; i++) {
+    if (rawKfs[i].t < rawKfs[i - 1].t) {
+      isSorted = false;
+      break;
+    }
+  }
+  const kfs = isSorted ? rawKfs : [...rawKfs].sort((a, b) => a.t - b.t);
+  if (t <= kfs[0].t) {
+    const first = kfs[0];
+    return { ...crop, x: first.x, y: first.y, w: first.w, h: first.h };
+  }
+  const last = kfs[kfs.length - 1];
+  if (t >= last.t) {
+    return { ...crop, x: last.x, y: last.y, w: last.w, h: last.h };
+  }
+  for (let i = 0; i < kfs.length - 1; i++) {
+    const a = kfs[i];
+    const b = kfs[i + 1];
+    if (t >= a.t && t <= b.t) {
+      const dt = b.t - a.t;
+      const alpha = dt > 1e-4 ? (t - a.t) / dt : 0;
+      return {
+        ...crop,
+        x: a.x + (b.x - a.x) * alpha,
+        y: a.y + (b.y - a.y) * alpha,
+        w: a.w + (b.w - a.w) * alpha,
+        h: a.h + (b.h - a.h) * alpha,
+      };
+    }
+  }
+  return crop;
+}
+
+function interpolateDrawingPoints(d: DrawingItem, t: number): DrawingPoint[] {
+  const rawKfs = d.keyframes;
+  if (!rawKfs || rawKfs.length < 2) {
+    return d.points;
+  }
+  let isSorted = true;
+  for (let i = 1; i < rawKfs.length; i++) {
+    if (rawKfs[i].t < rawKfs[i - 1].t) {
+      isSorted = false;
+      break;
+    }
+  }
+  const kfs = isSorted ? rawKfs : [...rawKfs].sort((a, b) => a.t - b.t);
+  if (t <= kfs[0].t) {
+    return kfs[0].points.length > 0 ? kfs[0].points : d.points;
+  }
+  const last = kfs[kfs.length - 1];
+  if (t >= last.t) {
+    return last.points.length > 0 ? last.points : d.points;
+  }
+  for (let i = 0; i < kfs.length - 1; i++) {
+    const a = kfs[i];
+    const b = kfs[i + 1];
+    if (t >= a.t && t <= b.t) {
+      if (a.points.length !== b.points.length || a.points.length === 0) {
+        return a.points.length > 0 ? a.points : d.points;
+      }
+      const dt = b.t - a.t;
+      const alpha = dt > 1e-4 ? Math.max(0, Math.min(1, (t - a.t) / dt)) : 0;
+      return a.points.map((pa, idx) => {
+        const pb = b.points[idx];
+        return {
+          x: pa.x + (pb.x - pa.x) * alpha,
+          y: pa.y + (pb.y - pa.y) * alpha,
+        };
+      });
+    }
+  }
+  return d.points;
 }
 
 function renderSvgDrawing(
@@ -804,7 +885,8 @@ export const CenterVideoPlayer: React.FC = () => {
         savedCrop.y > 0.005 ||
         savedCrop.w < 0.99 ||
         savedCrop.h < 0.99 ||
-        savedCrop.fitMode === 'cover'),
+        savedCrop.fitMode === 'cover' ||
+        (savedCrop.keyframes?.length ?? 0) >= 2),
   );
   const isTimedCrop = Boolean(
     hasActiveCrop &&
@@ -837,11 +919,12 @@ export const CenterVideoPlayer: React.FC = () => {
     activeTimedCropItem || (isTimedCrop && isCropActiveAtPlayhead),
   );
 
-  const playbackCrop: VideoCropRect = activeTimedCropItem
+  const rawPlaybackCrop: VideoCropRect = activeTimedCropItem
     ? activeTimedCropItem
     : hasActiveCrop && isCropActiveAtPlayhead
       ? savedCrop
       : { x: 0, y: 0, w: 1, h: 1, fitMode: 'contain' };
+  const playbackCrop: VideoCropRect = interpolateCropAtTime(rawPlaybackCrop, playhead);
   const activeCrop = draftCrop ?? savedCrop;
 
   const splitScreen = project.workspaceState.splitScreen;
@@ -857,10 +940,18 @@ export const CenterVideoPlayer: React.FC = () => {
   const targetAspectNum =
     targetRatio === '9:16' ? 9 / 16 : targetRatio === '1:1' ? 1 : 16 / 9;
   const effNatW =
-    naturalDims.w > 16 ? naturalDims.w : (project.sourceVideo.width ?? naturalDims.w);
+    naturalDims.w > 16
+      ? naturalDims.w
+      : (project.sourceVideo.width && project.sourceVideo.width > 0
+          ? project.sourceVideo.width
+          : 16);
   const effNatH =
-    naturalDims.h > 9 ? naturalDims.h : (project.sourceVideo.height ?? naturalDims.h);
-  const natAspect = effNatW / Math.max(1, effNatH);
+    naturalDims.h > 9
+      ? naturalDims.h
+      : (project.sourceVideo.height && project.sourceVideo.height > 0
+          ? project.sourceVideo.height
+          : 9);
+  const natAspect = Math.max(1, effNatW) / Math.max(1, effNatH);
   const computeFitPct = (
     contentAspect: number,
     containerAspect = targetAspectNum,
@@ -929,8 +1020,8 @@ export const CenterVideoPlayer: React.FC = () => {
       };
     }
     const dims = secondaryDimsMap[sec.id] ?? {
-      w: sec.width ?? 16,
-      h: sec.height ?? 9,
+      w: sec.width && sec.width > 0 ? sec.width : 16,
+      h: sec.height && sec.height > 0 ? sec.height : 9,
     };
     return {
       url: sec.mediaUrl,
@@ -958,12 +1049,12 @@ export const CenterVideoPlayer: React.FC = () => {
     : targetAspectNum / Math.max(0.15, 1 - splitTopRatio);
 
   const splitTopCropStyles = computePanelCropStyles(
-    splitTopCrop,
+    interpolateCropAtTime(splitTopCrop, playhead),
     topSourceInfo.aspect,
     splitTopPanelAspect,
   );
   const splitBottomCropStyles = computePanelCropStyles(
-    splitBottomCrop,
+    interpolateCropAtTime(splitBottomCrop, playhead),
     bottomSourceInfo.aspect,
     splitBottomPanelAspect,
   );
@@ -1996,7 +2087,7 @@ export const CenterVideoPlayer: React.FC = () => {
                   renderSvgDrawing(
                     d.id,
                     d.tool,
-                    d.points,
+                    interpolateDrawingPoints(d, playhead),
                     d.color,
                     d.strokeWidth,
                     d.opacity,

@@ -4,7 +4,10 @@ from pathlib import Path
 from typing import List, Tuple
 
 from schemas import CaptionItem, CaptionStyle, ClipItem, DrawingItem, ProjectState
-from services.canvas_geometry import resolve_canvas_dimensions
+from services.canvas_geometry import (
+    interpolate_drawing_points_at_time,
+    resolve_canvas_dimensions,
+)
 from services.transcription import clean_caption_text, clean_transcript_word
 
 
@@ -244,6 +247,45 @@ def _circle_ring_cmd(
     return " ".join(outer_parts + inner_parts)
 
 
+def _build_drawing_vector_cmd(
+    tool: str,
+    pts: List[Tuple[float, float]],
+    stroke_px: float,
+) -> str:
+    """Builds ASS vector drawing command string (`m`/`l`) for a normalized point list."""
+    if len(pts) < 2:
+        return ""
+    half_w = stroke_px / 2.0
+    if tool in {"freehand", "highlight"}:
+        eff_hw = half_w * 2.4 if tool == "highlight" else half_w
+        return _polyline_ribbon_cmd(pts, eff_hw)
+    if tool == "line":
+        return _polyline_ribbon_cmd([pts[0], pts[-1]], half_w)
+    if tool == "arrow":
+        x0, y0 = pts[0]
+        x1, y1 = pts[-1]
+        dx, dy = x1 - x0, y1 - y0
+        seg_len = math.hypot(dx, dy) or 1.0
+        head_len = min(seg_len * 0.45, max(24.0, half_w * 5.2))
+        head_hw = head_len * 0.55
+        ux, uy = dx / seg_len, dy / seg_len
+        bx, by = x1 - ux * head_len, y1 - uy * head_len
+        lx, ly = bx - uy * head_hw, by + ux * head_hw
+        rx, ry = bx + uy * head_hw, by - ux * head_hw
+        shaft_cmd = _polyline_ribbon_cmd([(x0, y0), (bx, by)], half_w)
+        head_cmd = (
+            f"m {int(round(x1))} {int(round(y1))} "
+            f"l {int(round(lx))} {int(round(ly))} "
+            f"l {int(round(rx))} {int(round(ry))}"
+        )
+        return f"{shaft_cmd} {head_cmd}".strip()
+    if tool == "rect":
+        return _rect_ring_cmd(pts[0][0], pts[0][1], pts[-1][0], pts[-1][1], stroke_px)
+    if tool == "circle":
+        return _circle_ring_cmd(pts[0][0], pts[0][1], pts[-1][0], pts[-1][1], stroke_px)
+    return ""
+
+
 def _build_ass_drawing_events(
     drawings: List[DrawingItem],
     res_x: int,
@@ -264,49 +306,49 @@ def _build_ass_drawing_events(
         if e <= max(0.0, s) + 0.05:
             continue
 
-        pts = [(pt.x * res_x, pt.y * res_y) for pt in d.points]
+        s_eff = max(0.0, s)
         stroke_px = max(3.0, float(d.strokeWidth) * (min_dim / 460.0))
-        half_w = stroke_px / 2.0
-        cmd = ""
-
-        if d.tool in {"freehand", "highlight"}:
-            eff_hw = half_w * 2.4 if d.tool == "highlight" else half_w
-            cmd = _polyline_ribbon_cmd(pts, eff_hw)
-        elif d.tool == "line":
-            cmd = _polyline_ribbon_cmd([pts[0], pts[-1]], half_w)
-        elif d.tool == "arrow":
-            x0, y0 = pts[0]
-            x1, y1 = pts[-1]
-            dx, dy = x1 - x0, y1 - y0
-            seg_len = math.hypot(dx, dy) or 1.0
-            head_len = min(seg_len * 0.45, max(24.0, half_w * 5.2))
-            head_hw = head_len * 0.55
-            ux, uy = dx / seg_len, dy / seg_len
-            bx, by = x1 - ux * head_len, y1 - uy * head_len
-            lx, ly = bx - uy * head_hw, by + ux * head_hw
-            rx, ry = bx + uy * head_hw, by - ux * head_hw
-            shaft_cmd = _polyline_ribbon_cmd([(x0, y0), (bx, by)], half_w)
-            head_cmd = (
-                f"m {int(round(x1))} {int(round(y1))} "
-                f"l {int(round(lx))} {int(round(ly))} "
-                f"l {int(round(rx))} {int(round(ry))}"
-            )
-            cmd = f"{shaft_cmd} {head_cmd}".strip()
-        elif d.tool == "rect":
-            cmd = _rect_ring_cmd(pts[0][0], pts[0][1], pts[-1][0], pts[-1][1], stroke_px)
-        elif d.tool == "circle":
-            cmd = _circle_ring_cmd(pts[0][0], pts[0][1], pts[-1][0], pts[-1][1], stroke_px)
-
-        if not cmd:
-            continue
-
         eff_opacity = min(d.opacity, 0.45) if d.tool == "highlight" else d.opacity
         alpha_byte = max(0, min(255, int(round((1.0 - max(0.05, min(1.0, eff_opacity))) * 255))))
         color_bgr = _hex_to_ass_color(d.color).lstrip("&H")
         color_bgr = color_bgr[2:] if len(color_bgr) == 8 else color_bgr
+        style_prefix = f"{{\\p1\\pos(0,0)\\an7\\1c&H{color_bgr}&\\1a&H{alpha_byte:02X}&}}"
+
+        raw_kfs = list(getattr(d, "keyframes", None) or [])
+        if len(raw_kfs) >= 2:
+            span = e - s_eff
+            n_steps = min(64, max(2, int(math.ceil(span / 0.125))))
+            step_dt = span / float(n_steps)
+            sampled_spans: List[Tuple[float, float, str]] = []
+            for idx in range(n_steps):
+                t0 = s_eff + step_dt * idx
+                t1 = e if idx == n_steps - 1 else (s_eff + step_dt * (idx + 1))
+                t_mid = (t0 + t1) * 0.5 + timeline_offset
+                pts_t = interpolate_drawing_points_at_time(d, t_mid)
+                px_pts = [(pt.x * res_x, pt.y * res_y) for pt in pts_t]
+                cmd_t = _build_drawing_vector_cmd(d.tool, px_pts, stroke_px)
+                if not cmd_t:
+                    continue
+                if sampled_spans and sampled_spans[-1][2] == cmd_t:
+                    prev_s, _, prev_cmd = sampled_spans[-1]
+                    sampled_spans[-1] = (prev_s, t1, prev_cmd)
+                else:
+                    sampled_spans.append((t0, t1, cmd_t))
+            for seg_s, seg_e, seg_cmd in sampled_spans:
+                events.append(
+                    f"Dialogue: 2,{_format_ass_time(seg_s)},{_format_ass_time(seg_e)},DrawingOverlay,,0,0,0,,"
+                    f"{style_prefix}{seg_cmd}{{\\p0}}"
+                )
+            continue
+
+        pts = [(pt.x * res_x, pt.y * res_y) for pt in d.points]
+        cmd = _build_drawing_vector_cmd(d.tool, pts, stroke_px)
+        if not cmd:
+            continue
+
         events.append(
-            f"Dialogue: 2,{_format_ass_time(max(0.0, s))},{_format_ass_time(e)},DrawingOverlay,,0,0,0,,"
-            f"{{\\p1\\pos(0,0)\\an7\\1c&H{color_bgr}&\\1a&H{alpha_byte:02X}&}}{cmd}{{\\p0}}"
+            f"Dialogue: 2,{_format_ass_time(s_eff)},{_format_ass_time(e)},DrawingOverlay,,0,0,0,,"
+            f"{style_prefix}{cmd}{{\\p0}}"
         )
     return events
 

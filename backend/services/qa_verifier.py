@@ -18,7 +18,9 @@ from schemas import (
     AudioEditItem,
     CaptionItem,
     ClipItem,
+    CropKeyframe,
     DrawingItem,
+    DrawingKeyframe,
     DrawingPoint,
     EditPlan,
     EditPlanCaptionStyle,
@@ -34,6 +36,7 @@ from services.ass_subtitles import generate_ass_subtitles
 from services.canvas_geometry import (
     compute_crop_iou,
     get_split_panel_spec,
+    interpolate_crop_at_time,
     is_dual_source_split,
     is_overlapping_split_crops,
     is_overlapping_split_layout,
@@ -42,7 +45,11 @@ from services.canvas_geometry import (
     resolve_canvas_dimensions,
 )
 from services.cv_grounding import analyze_project_clip
-from services.model_registry import get_gemini_models_chain, get_nvidia_vision_models_chain
+from services.model_registry import (
+    get_gemini_models_chain,
+    get_nvidia_vision_models_chain,
+    report_model_failure,
+)
 from services.nvidia_client import (
     build_nvidia_vision_user_content,
     call_nvidia_chat,
@@ -100,10 +107,43 @@ class QAReport(BaseModel):
 def probe_rendered_video(
     rendered_mp4: Path, ffmpeg_bin: Optional[str] = None
 ) -> Dict[str, Any]:
-    """Probes rendered MP4 dimensions, streams, and durations via ffprobe (0 AI tokens)."""
+    """Probes rendered MP4 dimensions, streams, and durations via ffprobe or PyAV fallback (0 AI tokens)."""
     ffprobe_bin = _find_ffprobe(ffmpeg_bin)
     if not ffprobe_bin:
-        raise RuntimeError("ffprobe binary not found for Layer 1 QA verification.")
+        try:
+            import av
+
+            with av.open(str(rendered_mp4.resolve())) as container:
+                v_stream = next((s for s in container.streams if s.type == "video"), None)
+                a_stream = next((s for s in container.streams if s.type == "audio"), None)
+                fmt_dur = (
+                    float(container.duration) / float(av.time_base)
+                    if container.duration and container.duration > 0
+                    else None
+                )
+                v_dur = (
+                    float(v_stream.duration * v_stream.time_base)
+                    if v_stream is not None and v_stream.duration and v_stream.time_base
+                    else fmt_dur
+                )
+                a_dur = (
+                    float(a_stream.duration * a_stream.time_base)
+                    if a_stream is not None and a_stream.duration and a_stream.time_base
+                    else fmt_dur
+                )
+                vw = int(v_stream.codec_context.width or 0) if v_stream is not None else 0
+                vh = int(v_stream.codec_context.height or 0) if v_stream is not None else 0
+                return {
+                    "width": vw if vw > 0 else None,
+                    "height": vh if vh > 0 else None,
+                    "has_video": v_stream is not None,
+                    "has_audio": a_stream is not None,
+                    "video_duration": v_dur,
+                    "audio_duration": a_dur,
+                    "format_duration": fmt_dur,
+                }
+        except Exception as exc:
+            raise RuntimeError(f"ffprobe binary not found and PyAV probe failed: {exc}") from exc
 
     cmd = [
         ffprobe_bin,
@@ -616,7 +656,7 @@ def run_layer2_vision_qa(
 
     raw_reply: Optional[str] = None
     if has_gemini:
-        for model_id in get_gemini_models_chain()[:2]:
+        for model_id in get_gemini_models_chain()[:5]:
             try:
                 client = genai.Client(
                     api_key=gemini_key, http_options=types.HttpOptions(timeout=25000)
@@ -635,11 +675,12 @@ def run_layer2_vision_qa(
                 raw_reply = resp.text or ""
                 if raw_reply:
                     break
-            except Exception:
+            except Exception as exc:
+                report_model_failure("gemini", model_id, exc)
                 continue
 
     if not raw_reply and has_nvidia:
-        for nv_model in get_nvidia_vision_models_chain()[:2]:
+        for nv_model in get_nvidia_vision_models_chain()[:4]:
             try:
                 content = build_nvidia_vision_user_content(
                     qa_prompt, [(0.0, sheet_bytes)]
@@ -648,12 +689,14 @@ def run_layer2_vision_qa(
                     model_id=nv_model,
                     messages=[{"role": "user", "content": content}],
                     temperature=0.1,
-                    max_tokens=700,
+                    max_tokens=1200,
                     timeout=25.0,
+                    enable_thinking=False,
                 )
                 if raw_reply:
                     break
-            except Exception:
+            except Exception as exc:
+                report_model_failure("nvidia", nv_model, exc)
                 continue
 
     if not raw_reply:
@@ -914,14 +957,50 @@ def _tl_to_source_seconds(tl_t: float, project_state: ProjectState) -> float:
     return round(clips[-1].sourceEnd, 3)
 
 
+def _parse_crop_keyframes(raw_kfs: Any) -> List[CropKeyframe]:
+    if not isinstance(raw_kfs, list) or not raw_kfs:
+        return []
+    out: List[CropKeyframe] = []
+    for item in raw_kfs:
+        if isinstance(item, CropKeyframe):
+            out.append(item)
+            continue
+        if not isinstance(item, dict):
+            continue
+        try:
+            kt = max(0.0, float(item.get("t", 0.0)))
+            kx = max(0.0, min(0.95, float(item.get("x", 0.0))))
+            ky = max(0.0, min(0.95, float(item.get("y", 0.0))))
+            kw = max(0.05, min(1.0 - kx, float(item.get("w", 1.0))))
+            kh = max(0.05, min(1.0 - ky, float(item.get("h", 1.0))))
+            if all(math.isfinite(v) for v in (kt, kx, ky, kw, kh)):
+                out.append(CropKeyframe(t=round(kt, 3), x=round(kx, 4), y=round(ky, 4), w=round(kw, 4), h=round(kh, 4)))
+        except (TypeError, ValueError):
+            continue
+    out.sort(key=lambda k: k.t)
+    return out if len(out) >= 2 else []
+
+
+def _slice_crop_keyframes(kfs: List[CropKeyframe], win_s: float, win_e: float) -> List[CropKeyframe]:
+    if len(kfs) < 2:
+        return []
+    sliced = [
+        k.model_copy(update={"t": round(max(win_s, min(win_e, float(k.t))), 3)})
+        for k in kfs
+        if win_s - 0.05 <= float(k.t) <= win_e + 0.05
+    ]
+    return sliced if len(sliced) >= 2 else []
+
+
 def _panel_arg_to_model(raw_p: Any, fallback_crop: Optional[VideoCropRect] = None) -> SplitScreenPanel:
     rp = raw_p if isinstance(raw_p, dict) else {}
     src_id = str(rp.get("source_id") or rp.get("sourceId") or "primary")
     raw_c = rp.get("crop")
     norm_c = normalize_vision_box(raw_c) if raw_c is not None else None
     fit = "contain" if (isinstance(raw_c, dict) and str(raw_c.get("fit_mode") or raw_c.get("fitMode") or "").lower() == "contain") else "cover"
+    kfs = _parse_crop_keyframes(raw_c.get("keyframes") if isinstance(raw_c, dict) else None)
     crop_obj = (
-        VideoCropRect(x=norm_c["x"], y=norm_c["y"], w=norm_c["w"], h=norm_c["h"], fitMode=fit)
+        VideoCropRect(x=norm_c["x"], y=norm_c["y"], w=norm_c["w"], h=norm_c["h"], fitMode=fit, keyframes=kfs)
         if norm_c is not None
         else (fallback_crop.model_copy() if fallback_crop is not None else VideoCropRect(x=0.0, y=0.0, w=1.0, h=1.0, fitMode="contain"))
     )
@@ -1079,11 +1158,13 @@ def apply_tool_calls_to_project_state_preview(
             norm_vc = normalize_vision_box(args)
             if norm_vc is not None:
                 raw_fit = str(args.get("fit_mode") or args.get("fitMode") or "").lower()
+                kfs = _parse_crop_keyframes(args.get("keyframes"))
                 is_reset = (
                     norm_vc["x"] <= 0.005
                     and norm_vc["y"] <= 0.005
                     and norm_vc["w"] >= 0.99
                     and norm_vc["h"] >= 0.99
+                    and not kfs
                 )
                 if raw_fit == "cover":
                     fit = "cover"
@@ -1093,19 +1174,68 @@ def apply_tool_calls_to_project_state_preview(
                     fit = "cover"
                 else:
                     fit = "contain"
-                rect = VideoCropRect(
-                    x=norm_vc["x"],
-                    y=norm_vc["y"],
-                    w=norm_vc["w"],
-                    h=norm_vc["h"],
-                    start=float(args["start"]) if args.get("start") is not None else None,
-                    end=float(args["end"]) if args.get("end") is not None else None,
-                    fitMode=fit,
+                has_win = (
+                    args.get("start") is not None
+                    and args.get("end") is not None
+                    and float(args["end"]) > float(args["start"]) + 0.1
                 )
-                if rect.start is not None and rect.end is not None:
-                    st.workspaceState.timedCrops.append(rect)
+                if is_reset and not has_win:
+                    st.workspaceState.crop = None
+                    st.workspaceState.timedCrops = []
+                elif has_win:
+                    t_s = max(0.0, round(float(args["start"]), 2))
+                    t_e = max(t_s + 0.2, round(float(args["end"]), 2))
+                    next_timed: List[VideoCropRect] = []
+                    for existing in st.workspaceState.timedCrops or []:
+                        if existing.start is None or existing.end is None:
+                            next_timed.append(existing)
+                            continue
+                        if existing.end <= t_s + 0.05 or existing.start >= t_e - 0.05:
+                            next_timed.append(existing)
+                            continue
+                        if t_s - existing.start >= 0.2:
+                            next_timed.append(
+                                existing.model_copy(
+                                    update={
+                                        "end": round(t_s, 2),
+                                        "keyframes": _slice_crop_keyframes(list(existing.keyframes or []), existing.start, t_s),
+                                    }
+                                )
+                            )
+                        if existing.end - t_e >= 0.2:
+                            next_timed.append(
+                                existing.model_copy(
+                                    update={
+                                        "start": round(t_e, 2),
+                                        "keyframes": _slice_crop_keyframes(list(existing.keyframes or []), t_e, existing.end),
+                                    }
+                                )
+                            )
+                    if not (is_reset and fit == "contain"):
+                        win_kfs = _slice_crop_keyframes(kfs, t_s, t_e) or kfs
+                        next_timed.append(
+                            VideoCropRect(
+                                x=norm_vc["x"],
+                                y=norm_vc["y"],
+                                w=norm_vc["w"],
+                                h=norm_vc["h"],
+                                start=t_s,
+                                end=t_e,
+                                fitMode=fit,
+                                keyframes=win_kfs,
+                            )
+                        )
+                    next_timed.sort(key=lambda c: float(c.start or 0.0))
+                    st.workspaceState.timedCrops = next_timed
                 else:
-                    st.workspaceState.crop = rect
+                    st.workspaceState.crop = VideoCropRect(
+                        x=norm_vc["x"],
+                        y=norm_vc["y"],
+                        w=norm_vc["w"],
+                        h=norm_vc["h"],
+                        fitMode=fit,
+                        keyframes=kfs,
+                    )
         elif tc.name == "set_timed_crops":
             crops_out: List[VideoCropRect] = []
             for raw_c in args.get("crops") or []:
@@ -1113,6 +1243,7 @@ def apply_tool_calls_to_project_state_preview(
                 if norm_c is None or not isinstance(raw_c, dict):
                     continue
                 fit = "cover" if str(raw_c.get("fit_mode") or raw_c.get("fitMode") or "").lower() == "cover" else "contain"
+                kfs = _parse_crop_keyframes(raw_c.get("keyframes"))
                 crops_out.append(
                     VideoCropRect(
                         x=norm_c["x"],
@@ -1122,6 +1253,7 @@ def apply_tool_calls_to_project_state_preview(
                         start=float(raw_c["start"]) if raw_c.get("start") is not None else None,
                         end=float(raw_c["end"]) if raw_c.get("end") is not None else None,
                         fitMode=fit,
+                        keyframes=kfs,
                     )
                 )
             st.workspaceState.timedCrops = crops_out
@@ -1136,8 +1268,10 @@ def apply_tool_calls_to_project_state_preview(
                 bc_norm = normalize_vision_box(bc_raw) or {"x": 0.0, "y": 0.5, "w": 1.0, "h": 0.5}
                 t_fit = "contain" if isinstance(tc_raw, dict) and str(tc_raw.get("fit_mode") or tc_raw.get("fitMode") or "").lower() == "contain" else "cover"
                 b_fit = "contain" if isinstance(bc_raw, dict) and str(bc_raw.get("fit_mode") or bc_raw.get("fitMode") or "").lower() == "contain" else "cover"
-                top_c = VideoCropRect(x=tc_norm["x"], y=tc_norm["y"], w=tc_norm["w"], h=tc_norm["h"], fitMode=t_fit)
-                bot_c = VideoCropRect(x=bc_norm["x"], y=bc_norm["y"], w=bc_norm["w"], h=bc_norm["h"], fitMode=b_fit)
+                t_kfs = _parse_crop_keyframes(tc_raw.get("keyframes") if isinstance(tc_raw, dict) else None)
+                b_kfs = _parse_crop_keyframes(bc_raw.get("keyframes") if isinstance(bc_raw, dict) else None)
+                top_c = VideoCropRect(x=tc_norm["x"], y=tc_norm["y"], w=tc_norm["w"], h=tc_norm["h"], fitMode=t_fit, keyframes=t_kfs)
+                bot_c = VideoCropRect(x=bc_norm["x"], y=bc_norm["y"], w=bc_norm["w"], h=bc_norm["h"], fitMode=b_fit, keyframes=b_kfs)
                 tp_raw = args.get("top_panel") or args.get("topPanel")
                 bp_raw = args.get("bottom_panel") or args.get("bottomPanel")
                 mode = args.get("mode") if args.get("mode") in {"vertical_stack", "vertical", "horizontal"} else "vertical_stack"
@@ -1165,7 +1299,8 @@ def apply_tool_calls_to_project_state_preview(
                 nc = normalize_vision_box(args["crop"])
                 if nc is not None:
                     fit = "contain" if str(args["crop"].get("fit_mode") or "").lower() == "contain" else "cover"
-                    cur_p.crop = VideoCropRect(x=nc["x"], y=nc["y"], w=nc["w"], h=nc["h"], fitMode=fit)
+                    kfs = _parse_crop_keyframes(args["crop"].get("keyframes"))
+                    cur_p.crop = VideoCropRect(x=nc["x"], y=nc["y"], w=nc["w"], h=nc["h"], fitMode=fit, keyframes=kfs)
             if not cur_p.cropEnabled:
                 cur_p.crop = VideoCropRect(x=0.0, y=0.0, w=1.0, h=1.0, fitMode="contain")
             if pkey == "top":
@@ -1197,6 +1332,17 @@ def apply_tool_calls_to_project_state_preview(
                 for p in (args.get("points") or [])
                 if isinstance(p, dict)
             ]
+            kfs: List[DrawingKeyframe] = []
+            for kf in (args.get("keyframes") or []):
+                if not isinstance(kf, dict) or not isinstance(kf.get("points"), list):
+                    continue
+                k_pts = [
+                    DrawingPoint(x=float(p.get("x", 0.5)), y=float(p.get("y", 0.5)))
+                    for p in kf["points"]
+                    if isinstance(p, dict)
+                ]
+                if len(k_pts) >= 2:
+                    kfs.append(DrawingKeyframe(t=float(kf.get("t", 0.0)), points=k_pts))
             st.tracks.drawings.append(
                 DrawingItem(
                     id=tc.id,
@@ -1204,6 +1350,7 @@ def apply_tool_calls_to_project_state_preview(
                     end=float(args.get("end", 1.5)),
                     tool=args.get("tool") if args.get("tool") in {"freehand", "line", "arrow", "circle", "rect", "highlight"} else "arrow",
                     points=pts,
+                    keyframes=kfs if len(kfs) >= 2 else [],
                     color=str(args.get("color") or "#EF4444"),
                     strokeWidth=int(args.get("stroke_width") or 6),
                     opacity=float(args.get("opacity") or 1.0),
@@ -1567,17 +1714,30 @@ def build_preview_spot_check_command(
             top_sid, _, _ = get_split_panel_spec(ss, "top")
             bot_sid, _, _ = get_split_panel_spec(ss, "bottom")
 
+            top_p_eval = (
+                ss.topPanel.model_copy(update={"crop": interpolate_crop_at_time(ss.topPanel.crop, tl_t)})
+                if ss.topPanel is not None
+                else None
+            )
+            bot_p_eval = (
+                ss.bottomPanel.model_copy(update={"crop": interpolate_crop_at_time(ss.bottomPanel.crop, tl_t)})
+                if ss.bottomPanel is not None
+                else None
+            )
+            top_c_eval = interpolate_crop_at_time(ss.topCrop, tl_t)
+            bot_c_eval = interpolate_crop_at_time(ss.bottomCrop, tl_t)
+
             if is_horiz:
                 lw = max(2, (int(round(out_w * top_ratio)) // 2) * 2)
                 rw = max(2, out_w - lw)
-                t_chain = _build_panel_crop_scale_chain(lw, out_h, ss.topPanel, ss.topCrop)
-                b_chain = _build_panel_crop_scale_chain(rw, out_h, ss.bottomPanel, ss.bottomCrop)
+                t_chain = _build_panel_crop_scale_chain(lw, out_h, top_p_eval, top_c_eval)
+                b_chain = _build_panel_crop_scale_chain(rw, out_h, bot_p_eval, bot_c_eval)
                 stack_f = "hstack=inputs=2"
             else:
                 th = max(2, (int(round(out_h * top_ratio)) // 2) * 2)
                 bh = max(2, out_h - th)
-                t_chain = _build_panel_crop_scale_chain(out_w, th, ss.topPanel, ss.topCrop)
-                b_chain = _build_panel_crop_scale_chain(out_w, bh, ss.bottomPanel, ss.bottomCrop)
+                t_chain = _build_panel_crop_scale_chain(out_w, th, top_p_eval, top_c_eval)
+                b_chain = _build_panel_crop_scale_chain(out_w, bh, bot_p_eval, bot_c_eval)
                 stack_f = "vstack=inputs=2"
 
             t_src_idx = prim_idx
@@ -1609,7 +1769,8 @@ def build_preview_spot_check_command(
             active_crop = preview_state.workspaceState.crop
             if active_crop is None and preview_state.workspaceState.timedCrops:
                 active_crop = preview_state.workspaceState.timedCrops[0]
-            c_chain = _build_crop_scale_chain(out_w, out_h, active_crop, default_fit="contain")
+            eval_crop = interpolate_crop_at_time(active_crop, tl_t)
+            c_chain = _build_crop_scale_chain(out_w, out_h, eval_crop, default_fit="contain")
             filter_parts.append(
                 f"[{prim_idx}:v]{c_chain},setsar=1,{cap_drawbox}[v{f_idx}]"
             )
@@ -1728,7 +1889,7 @@ def run_pre_delivery_vision_spot_check(
 
     raw_reply: Optional[str] = None
     if has_gemini:
-        for model_id in get_gemini_models_chain()[:2]:
+        for model_id in get_gemini_models_chain()[:5]:
             try:
                 client = genai.Client(
                     api_key=gemini_key, http_options=types.HttpOptions(timeout=25000)
@@ -1747,23 +1908,26 @@ def run_pre_delivery_vision_spot_check(
                 raw_reply = resp.text or ""
                 if raw_reply:
                     break
-            except Exception:
+            except Exception as exc:
+                report_model_failure("gemini", model_id, exc)
                 continue
 
     if not raw_reply and has_nvidia:
-        for nv_model in get_nvidia_vision_models_chain()[:2]:
+        for nv_model in get_nvidia_vision_models_chain()[:4]:
             try:
                 content = build_nvidia_vision_user_content(qa_prompt, [(0.0, sheet_bytes)])
                 raw_reply = call_nvidia_chat(
                     model_id=nv_model,
                     messages=[{"role": "user", "content": content}],
                     temperature=0.1,
-                    max_tokens=700,
+                    max_tokens=1200,
                     timeout=25.0,
+                    enable_thinking=False,
                 )
                 if raw_reply:
                     break
-            except Exception:
+            except Exception as exc:
+                report_model_failure("nvidia", nv_model, exc)
                 continue
 
     if not raw_reply:
@@ -2054,7 +2218,8 @@ def build_critic_contact_sheet_command(
         )
 
         if active_timed_crop is not None:
-            c_chain = _build_crop_scale_chain(full_w, full_h, active_timed_crop, default_fit="contain")
+            eval_tc = interpolate_crop_at_time(active_timed_crop, tl_t)
+            c_chain = _build_crop_scale_chain(full_w, full_h, eval_tc, default_fit="contain")
             filter_parts.append(
                 f"[{prim_idx}:v]{c_chain},setsar=1{ass_chain},{tile_scale}[v{f_idx}]"
             )
@@ -2063,18 +2228,30 @@ def build_critic_contact_sheet_command(
             is_horiz = getattr(ss, "mode", "vertical_stack") == "horizontal"
             top_sid, _, _ = get_split_panel_spec(ss, "top")
             bot_sid, _, _ = get_split_panel_spec(ss, "bottom")
+            top_p_eval = (
+                ss.topPanel.model_copy(update={"crop": interpolate_crop_at_time(ss.topPanel.crop, tl_t)})
+                if ss.topPanel is not None
+                else None
+            )
+            bot_p_eval = (
+                ss.bottomPanel.model_copy(update={"crop": interpolate_crop_at_time(ss.bottomPanel.crop, tl_t)})
+                if ss.bottomPanel is not None
+                else None
+            )
+            top_c_eval = interpolate_crop_at_time(ss.topCrop, tl_t)
+            bot_c_eval = interpolate_crop_at_time(ss.bottomCrop, tl_t)
 
             if is_horiz:
                 lw = max(2, (int(round(full_w * top_ratio)) // 2) * 2)
                 rw = max(2, full_w - lw)
-                t_chain = _build_panel_crop_scale_chain(lw, full_h, ss.topPanel, ss.topCrop)
-                b_chain = _build_panel_crop_scale_chain(rw, full_h, ss.bottomPanel, ss.bottomCrop)
+                t_chain = _build_panel_crop_scale_chain(lw, full_h, top_p_eval, top_c_eval)
+                b_chain = _build_panel_crop_scale_chain(rw, full_h, bot_p_eval, bot_c_eval)
                 stack_f = "hstack=inputs=2"
             else:
                 th = max(2, (int(round(full_h * top_ratio)) // 2) * 2)
                 bh = max(2, full_h - th)
-                t_chain = _build_panel_crop_scale_chain(full_w, th, ss.topPanel, ss.topCrop)
-                b_chain = _build_panel_crop_scale_chain(full_w, bh, ss.bottomPanel, ss.bottomCrop)
+                t_chain = _build_panel_crop_scale_chain(full_w, th, top_p_eval, top_c_eval)
+                b_chain = _build_panel_crop_scale_chain(full_w, bh, bot_p_eval, bot_c_eval)
                 stack_f = "vstack=inputs=2"
 
             t_src_idx = prim_idx
@@ -2114,7 +2291,8 @@ def build_critic_contact_sheet_command(
                 )
                 else None
             )
-            c_chain = _build_crop_scale_chain(full_w, full_h, active_crop, default_fit="contain")
+            eval_active_crop = interpolate_crop_at_time(active_crop, tl_t)
+            c_chain = _build_crop_scale_chain(full_w, full_h, eval_active_crop, default_fit="contain")
             filter_parts.append(
                 f"[{prim_idx}:v]{c_chain},setsar=1{ass_chain},{tile_scale}[v{f_idx}]"
             )
@@ -2168,8 +2346,8 @@ def build_raw_source_reference_command(
 
 def _resolve_reviewer_model_chains() -> Tuple[List[str], List[str]]:
     """Returns (gemini_chain, nvidia_chain) prioritizing optional CLIPFORGE_REVIEWER_MODEL."""
-    gem_chain = list(get_gemini_models_chain()[:2])
-    nv_chain = list(get_nvidia_vision_models_chain()[:2])
+    gem_chain = list(get_gemini_models_chain()[:5])
+    nv_chain = list(get_nvidia_vision_models_chain()[:4])
     override = os.getenv("CLIPFORGE_REVIEWER_MODEL", "").strip()
     if not override:
         return gem_chain, nv_chain
@@ -2427,6 +2605,7 @@ def run_critic_vision_review_round(
                             return txt, f"gemini:{model_id}", None
                     except Exception as exc2:
                         err_msg = str(exc2)
+                report_model_failure("gemini", model_id, err_msg)
                 continue
         return None, None, err_msg
 
@@ -2447,13 +2626,15 @@ def run_critic_vision_review_round(
                         {"role": "user", "content": content},
                     ],
                     temperature=0.1,
-                    max_tokens=900,
+                    max_tokens=1200,
                     timeout=25.0,
+                    enable_thinking=False,
                 )
                 if txt:
                     return txt, f"nvidia:{nv_model}", None
             except Exception as exc:
                 err_msg = str(exc)
+                report_model_failure("nvidia", nv_model, exc)
                 continue
         return None, None, err_msg
 
@@ -2570,23 +2751,61 @@ def _apply_critic_patches(
             pkey = "bottom" if str(p.get("panel") or "").strip().lower() == "bottom" else "top"
             norm_box = _parse_critic_xywh_box(p.get("box") if p.get("box") is not None else p.get("crop"))
             split_tc = next((tc for tc in calls if tc.name == "set_split_screen"), None)
-            if norm_box is not None and split_tc is not None and isinstance(split_tc.arguments, dict):
-                s_args = copy.deepcopy(split_tc.arguments)
+            upd_tc = next(
+                (tc for tc in calls if tc.name == "update_split_panel" and (tc.arguments or {}).get("panel") == pkey),
+                None,
+            )
+            target_split_tc = split_tc or upd_tc
+            if norm_box is not None and target_split_tc is not None and isinstance(target_split_tc.arguments, dict):
+                s_args = copy.deepcopy(target_split_tc.arguments)
                 ar = preview_state.workspaceState.targetAspectRatio
                 out_w, out_h = resolve_canvas_dimensions(ar)
-                tr = max(0.15, min(0.85, float(s_args.get("top_ratio") or 0.5)))
-                is_horiz = s_args.get("mode") == "horizontal"
+                tr_src = (
+                    s_args.get("top_ratio")
+                    or s_args.get("topRatio")
+                    or (preview_state.workspaceState.splitScreen.topRatio if preview_state.workspaceState.splitScreen else None)
+                    or 0.5
+                )
+                tr = max(0.15, min(0.85, float(tr_src)))
+                is_horiz = (
+                    s_args.get("mode") == "horizontal"
+                    if split_tc is not None
+                    else bool(
+                        preview_state.workspaceState.splitScreen
+                        and preview_state.workspaceState.splitScreen.mode == "horizontal"
+                    )
+                )
                 if is_horiz:
                     lw = max(2, (int(round(out_w * tr)) // 2) * 2)
                     pw, ph = (lw, out_h) if pkey == "top" else (max(2, out_w - lw), out_h)
                 else:
                     th = max(2, (int(round(out_h * tr)) // 2) * 2)
                     pw, ph = (out_w, th) if pkey == "top" else (out_w, max(2, out_h - th))
-                cur_crop = s_args.get(f"{pkey}_crop") or (
-                    (s_args.get(f"{pkey}_panel") or {}).get("crop")
-                    if isinstance(s_args.get(f"{pkey}_panel"), dict)
-                    else None
-                )
+                cur_crop: Optional[Dict[str, Any]] = None
+                if split_tc is not None:
+                    panel_dict = (
+                        s_args.get(f"{pkey}_panel")
+                        if isinstance(s_args.get(f"{pkey}_panel"), dict)
+                        else s_args.get(f"{pkey}Panel")
+                    )
+                    crop_dict_cand = (
+                        s_args.get(f"{pkey}_crop")
+                        if isinstance(s_args.get(f"{pkey}_crop"), dict)
+                        else s_args.get(f"{pkey}Crop")
+                    )
+                    cur_crop = (
+                        crop_dict_cand
+                        if isinstance(crop_dict_cand, dict)
+                        else (panel_dict.get("crop") if isinstance(panel_dict, dict) else None)
+                    )
+                elif upd_tc is not None:
+                    cur_crop = s_args.get("crop") if isinstance(s_args.get("crop"), dict) else None
+                if cur_crop is None and preview_state.workspaceState.splitScreen is not None:
+                    ss_prev = preview_state.workspaceState.splitScreen
+                    p_prev = ss_prev.topPanel if pkey == "top" else ss_prev.bottomPanel
+                    c_prev = p_prev.crop if p_prev is not None else (ss_prev.topCrop if pkey == "top" else ss_prev.bottomCrop)
+                    if c_prev is not None:
+                        cur_crop = {"x": float(c_prev.x), "y": float(c_prev.y), "w": float(c_prev.w), "h": float(c_prev.h)}
                 norm_area = norm_box["w"] * norm_box["h"]
                 cur_area = (
                     (float(cur_crop.get("w", 1.0)) * float(cur_crop.get("h", 1.0)))
@@ -2637,11 +2856,24 @@ def _apply_critic_patches(
                         padding=0.05,
                     )
                 crop_dict = {**proj, "fit_mode": "cover"}
-                s_args[f"{pkey}_crop"] = crop_dict
-                if isinstance(s_args.get(f"{pkey}_panel"), dict):
-                    s_args[f"{pkey}_panel"]["crop_enabled"] = True
-                    s_args[f"{pkey}_panel"]["crop"] = crop_dict
-                split_tc.arguments = s_args
+                if split_tc is not None:
+                    s_args[f"{pkey}_crop"] = crop_dict
+                    if f"{pkey}Crop" in s_args:
+                        s_args[f"{pkey}Crop"] = crop_dict
+                    if isinstance(s_args.get(f"{pkey}_panel"), dict):
+                        s_args[f"{pkey}_panel"]["crop_enabled"] = True
+                        s_args[f"{pkey}_panel"]["crop"] = crop_dict
+                    if isinstance(s_args.get(f"{pkey}Panel"), dict):
+                        if "cropEnabled" in s_args[f"{pkey}Panel"]:
+                            s_args[f"{pkey}Panel"]["cropEnabled"] = True
+                        else:
+                            s_args[f"{pkey}Panel"]["crop_enabled"] = True
+                        s_args[f"{pkey}Panel"]["crop"] = crop_dict
+                    split_tc.arguments = s_args
+                elif upd_tc is not None:
+                    s_args["crop_enabled"] = True
+                    s_args["crop"] = crop_dict
+                    upd_tc.arguments = s_args
                 applied_notes.append(f"Critic patched {pkey} split crop")
                 canonical_ops.append({"type": ptype, "panel": pkey, "crop": crop_dict})
 
@@ -2676,7 +2908,9 @@ def _apply_critic_patches(
                         dict(c) for c in timed_crops_tc.arguments["crops"] if isinstance(c, dict)
                     ]
                     if patch_idx is not None and 0 <= patch_idx < len(crops_list):
-                        crops_list[patch_idx] = {**crops_list[patch_idx], **norm_box, "fit_mode": "cover"}
+                        updated_item = {**crops_list[patch_idx], **norm_box, "fit_mode": "cover"}
+                        updated_item.pop("keyframes", None)
+                        crops_list[patch_idx] = updated_item
                     elif patch_start is not None:
                         try:
                             ps_val = float(patch_start)
@@ -2692,11 +2926,19 @@ def _apply_critic_patches(
                                     abs(ps_val - float(crops_list[i].get("end", 0.0))),
                                 ),
                             )
-                            crops_list[best_i] = {**crops_list[best_i], **norm_box, "fit_mode": "cover"}
+                            updated_item = {**crops_list[best_i], **norm_box, "fit_mode": "cover"}
+                            updated_item.pop("keyframes", None)
+                            crops_list[best_i] = updated_item
                         else:
-                            crops_list = [{**c, **norm_box, "fit_mode": "cover"} for c in crops_list]
+                            crops_list = [
+                                {k: v for k, v in {**c, **norm_box, "fit_mode": "cover"}.items() if k != "keyframes"}
+                                for c in crops_list
+                            ]
                     else:
-                        crops_list = [{**c, **norm_box, "fit_mode": "cover"} for c in crops_list]
+                        crops_list = [
+                            {k: v for k, v in {**c, **norm_box, "fit_mode": "cover"}.items() if k != "keyframes"}
+                            for c in crops_list
+                        ]
                     timed_crops_tc.arguments = {
                         **dict(timed_crops_tc.arguments or {}),
                         "crops": crops_list,
@@ -2717,25 +2959,31 @@ def _apply_critic_patches(
                         and (tc.arguments or {}).get("end") is not None
                     ]
                     if patch_idx is not None and 0 <= patch_idx < len(crop_tcs):
-                        crop_tcs[patch_idx].arguments = {
+                        next_args = {
                             **dict(crop_tcs[patch_idx].arguments or {}),
                             **norm_box,
                             "fit_mode": "cover",
                         }
+                        next_args.pop("keyframes", None)
+                        crop_tcs[patch_idx].arguments = next_args
                     elif timed_vc_tcs and not base_tcs:
                         for tvc in timed_vc_tcs:
-                            tvc.arguments = {
+                            next_args = {
                                 **dict(tvc.arguments or {}),
                                 **norm_box,
                                 "fit_mode": "cover",
                             }
+                            next_args.pop("keyframes", None)
+                            tvc.arguments = next_args
                     else:
                         target_tc = base_tcs[0] if base_tcs else crop_tcs[0]
-                        target_tc.arguments = {
+                        next_args = {
                             **dict(target_tc.arguments or {}),
                             **norm_box,
                             "fit_mode": "cover",
                         }
+                        next_args.pop("keyframes", None)
+                        target_tc.arguments = next_args
                     applied_notes.append("Critic adjusted video crop")
                     canonical_ops.append({"type": ptype, "crop": norm_box})
 
@@ -2916,6 +3164,7 @@ def run_local_cv_precheck(
     # Collect primary-source active panels to inspect: (label, rect_dict, panel_w, panel_h, is_split_panel, target_ts, timed_idx)
     targets: List[Tuple[str, Dict[str, float], int, int, bool, Optional[float], Optional[int]]] = []
     ss = ws.splitScreen
+    rep_tl_t = float(sampled_frames[min(len(sampled_frames) - 1, len(sampled_frames) // 2)][0])
     if ss is not None and ss.enabled:
         tr = max(0.15, min(0.85, float(ss.topRatio)))
         is_horiz = getattr(ss, "mode", "vertical_stack") == "horizontal"
@@ -2930,7 +3179,15 @@ def run_local_cv_precheck(
                 th = max(2, (int(round(out_h * tr)) // 2) * 2)
                 pw, ph = (out_w, th) if pkey == "top" else (out_w, max(2, out_h - th))
             if crop_en:
-                targets.append((pkey, dict(eff), pw, ph, True, None, None))
+                panel_obj = ss.topPanel if pkey == "top" else ss.bottomPanel
+                raw_pc = panel_obj.crop if panel_obj is not None else (ss.topCrop if pkey == "top" else ss.bottomCrop)
+                eval_pc = interpolate_crop_at_time(raw_pc, rep_tl_t)
+                eval_eff = (
+                    {"x": float(eval_pc.x), "y": float(eval_pc.y), "w": float(eval_pc.w), "h": float(eval_pc.h)}
+                    if eval_pc is not None
+                    else dict(eff)
+                )
+                targets.append((pkey, eval_eff, pw, ph, True, None, None))
     if ws.timedCrops:
         for tc_idx, tc_item in enumerate(ws.timedCrops[:4]):
             mid_t = (
@@ -2938,15 +3195,17 @@ def run_local_cv_precheck(
                 if tc_item.start is not None and tc_item.end is not None
                 else None
             )
+            eval_tc = interpolate_crop_at_time(tc_item, mid_t if mid_t is not None else rep_tl_t) or tc_item
             lbl = "single" if tc_idx == 0 and not (ss is not None and ss.enabled) else f"timed_crop_{tc_idx + 1}"
             targets.append(
-                (lbl, {"x": float(tc_item.x), "y": float(tc_item.y), "w": float(tc_item.w), "h": float(tc_item.h)}, out_w, out_h, False, mid_t, tc_idx)
+                (lbl, {"x": float(eval_tc.x), "y": float(eval_tc.y), "w": float(eval_tc.w), "h": float(eval_tc.h)}, out_w, out_h, False, mid_t, tc_idx)
             )
     elif not (ss is not None and ss.enabled) and ws.crop is not None:
         c = ws.crop
         mid_c = (float(c.start) + float(c.end)) * 0.5 if c.start is not None and c.end is not None else None
+        eval_c = interpolate_crop_at_time(c, mid_c if mid_c is not None else rep_tl_t) or c
         targets.append(
-            ("single", {"x": float(c.x), "y": float(c.y), "w": float(c.w), "h": float(c.h)}, out_w, out_h, False, mid_c, None)
+            ("single", {"x": float(eval_c.x), "y": float(eval_c.y), "w": float(eval_c.w), "h": float(eval_c.h)}, out_w, out_h, False, mid_c, None)
         )
 
     if not targets:

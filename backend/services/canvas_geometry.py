@@ -1,7 +1,7 @@
 import math
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from schemas import DrawingPoint, SplitScreenLayout, VideoCropRect
+from schemas import DrawingItem, DrawingPoint, SplitScreenLayout, VideoCropRect, WorkspaceState
 
 
 def resolve_canvas_dimensions(aspect_ratio: str) -> Tuple[int, int]:
@@ -142,18 +142,26 @@ def project_subject_crop_to_panel(
         nx = max(bx, min(bx + bw - nw, fx - nw * 0.5))
         ny = max(by, min(by + bh - nh, fy - nh * 0.5))
 
+        max_rx = max(bx, (bx + bw) - 0.01) if bw >= 0.01 else bx
         rx = round(nx, 4)
         if rx < bx:
             rx = math.ceil(bx * 10000.0) / 10000.0
+        if rx > max_rx:
+            rx = math.floor(max_rx * 10000.0) / 10000.0
+        max_ry = max(by, (by + bh) - 0.01) if bh >= 0.01 else by
         ry = round(ny, 4)
         if ry < by:
             ry = math.ceil(by * 10000.0) / 10000.0
+        if ry > max_ry:
+            ry = math.floor(max_ry * 10000.0) / 10000.0
         max_rw = max(0.0, (bx + bw) - rx)
         max_rh = max(0.0, (by + bh) - ry)
-        rw = min(round(nw, 4), math.floor(max_rw * 10000.0) / 10000.0)
-        rh = min(round(nh, 4), math.floor(max_rh * 10000.0) / 10000.0)
-        rw = max(0.01, rw) if max_rw >= 0.01 else round(max_rw, 4)
-        rh = max(0.01, rh) if max_rh >= 0.01 else round(max_rh, 4)
+        floored_max_rw = math.floor(max_rw * 10000.0) / 10000.0
+        floored_max_rh = math.floor(max_rh * 10000.0) / 10000.0
+        rw = min(round(nw, 4), floored_max_rw)
+        rh = min(round(nh, 4), floored_max_rh)
+        rw = max(0.01, rw) if floored_max_rw >= 0.01 else floored_max_rw
+        rh = max(0.01, rh) if floored_max_rh >= 0.01 else floored_max_rh
         return {"x": rx, "y": ry, "w": rw, "h": rh}
 
     pad = max(0.0, min(0.35, float(padding)))
@@ -189,11 +197,15 @@ def project_subject_crop_to_panel(
 
     nx = max(0.0, min(1.0 - nw, cx - nw * 0.5))
     ny = max(0.0, min(1.0 - nh, cy_anchor - nh * 0.5))
+    rx = round(nx, 4)
+    ry = round(ny, 4)
+    rw = min(round(nw, 4), math.floor(max(0.0, 1.0 - rx) * 10000.0) / 10000.0)
+    rh = min(round(nh, 4), math.floor(max(0.0, 1.0 - ry) * 10000.0) / 10000.0)
     return {
-        "x": round(nx, 4),
-        "y": round(ny, 4),
-        "w": round(nw, 4),
-        "h": round(nh, 4),
+        "x": rx,
+        "y": ry,
+        "w": max(0.01, rw),
+        "h": max(0.01, rh),
     }
 
 
@@ -402,6 +414,14 @@ def _normalized_crop_box(crop: Optional[VideoCropRect]) -> Tuple[float, float, f
     return cx, cy, cw, ch, fit
 
 
+def _safe_finite_float(val: Any, default: float) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _extract_rect_coords(crop: Union[VideoCropRect, Dict[str, Any], None]) -> Tuple[float, float, float, float]:
     """Extracts clamped normalized (x, y, w, h) from a VideoCropRect or dict."""
     if crop is None:
@@ -416,11 +436,114 @@ def _extract_rect_coords(crop: Union[VideoCropRect, Dict[str, Any], None]) -> Tu
         raw_y = getattr(crop, "y", 0.0)
         raw_w = getattr(crop, "w", 1.0)
         raw_h = getattr(crop, "h", 1.0)
-    cx = _clamp01(float(raw_x))
-    cy = _clamp01(float(raw_y))
-    cw = max(0.01, min(1.0 - cx, float(raw_w)))
-    ch = max(0.01, min(1.0 - cy, float(raw_h)))
+    vx = _safe_finite_float(raw_x, 0.0)
+    vy = _safe_finite_float(raw_y, 0.0)
+    vw = _safe_finite_float(raw_w, 1.0)
+    vh = _safe_finite_float(raw_h, 1.0)
+    cx = max(0.0, min(0.99, vx))
+    cy = max(0.0, min(0.99, vy))
+    cw = max(0.01, min(1.0 - cx, vw))
+    ch = max(0.01, min(1.0 - cy, vh))
     return cx, cy, cw, ch
+
+
+def interpolate_crop_at_time(
+    crop: Optional[VideoCropRect],
+    tl_t: float,
+) -> Optional[VideoCropRect]:
+    """
+    Linearly interpolates keyframed VideoCropRect at timeline second `tl_t`
+    matching CenterVideoPlayer.tsx and FFmpeg's piecewise-linear crop filter.
+    """
+    if crop is None:
+        return None
+    raw_kfs = list(getattr(crop, "keyframes", None) or [])
+    if len(raw_kfs) < 2:
+        return crop
+    kfs = sorted(raw_kfs, key=lambda k: float(k.t))
+    t = float(tl_t)
+    if t <= float(kfs[0].t):
+        rx, ry, rw, rh = float(kfs[0].x), float(kfs[0].y), float(kfs[0].w), float(kfs[0].h)
+    elif t >= float(kfs[-1].t):
+        last = kfs[-1]
+        rx, ry, rw, rh = float(last.x), float(last.y), float(last.w), float(last.h)
+    else:
+        rx, ry, rw, rh = float(crop.x), float(crop.y), float(crop.w), float(crop.h)
+        for idx in range(len(kfs) - 1):
+            a = kfs[idx]
+            b = kfs[idx + 1]
+            if float(a.t) <= t <= float(b.t):
+                dt = float(b.t) - float(a.t)
+                alpha = (t - float(a.t)) / dt if dt > 1e-4 else 0.0
+                rx = float(a.x) + (float(b.x) - float(a.x)) * alpha
+                ry = float(a.y) + (float(b.y) - float(a.y)) * alpha
+                rw = float(a.w) + (float(b.w) - float(a.w)) * alpha
+                rh = float(a.h) + (float(b.h) - float(a.h)) * alpha
+                break
+    cx = max(0.0, min(0.95, rx))
+    cy = max(0.0, min(0.95, ry))
+    cw = max(0.05, min(1.0 - cx, rw))
+    ch = max(0.05, min(1.0 - cy, rh))
+    return crop.model_copy(
+        update={
+            "x": round(cx, 4),
+            "y": round(cy, 4),
+            "w": round(cw, 4),
+            "h": round(ch, 4),
+            "keyframes": [],
+        }
+    )
+
+
+def resolve_active_framing_at_time(
+    ws: Optional[WorkspaceState],
+    tl_time: float,
+) -> Tuple[Optional[VideoCropRect], Optional[SplitScreenLayout]]:
+    """
+    Resolves active `(crop, split_screen)` framing at timeline second `tl_time`,
+    matching `ffmpeg_render.py` and `qa_verifier.py` precedence:
+      1. Latest matching `ws.timedCrops` window `[start, end]`
+      2. Timed `ws.crop` window `[start, end]`
+      3. Active `ws.splitScreen` (if untimed or `tl_time` within `[start, end]`)
+      4. Static untimed `ws.crop`
+      5. `(None, None)`
+    """
+    if ws is None:
+        return None, None
+    t = float(tl_time)
+    for tc in reversed(ws.timedCrops or []):
+        if (
+            tc.start is not None
+            and tc.end is not None
+            and float(tc.end) > float(tc.start)
+            and float(tc.start) <= t <= float(tc.end)
+        ):
+            return interpolate_crop_at_time(tc, t), None
+
+    crop = ws.crop
+    if (
+        crop is not None
+        and crop.start is not None
+        and crop.end is not None
+        and float(crop.end) > float(crop.start)
+        and float(crop.start) <= t <= float(crop.end)
+    ):
+        return interpolate_crop_at_time(crop, t), None
+
+    split = ws.splitScreen
+    if split is not None and split.enabled:
+        split_timed = (
+            split.start is not None
+            and split.end is not None
+            and float(split.end) > float(split.start)
+        )
+        if not split_timed or (float(split.start) <= t <= float(split.end)):
+            return None, split
+
+    if crop is not None and (crop.start is None or crop.end is None):
+        return interpolate_crop_at_time(crop, t), None
+
+    return None, None
 
 
 def compute_crop_iou(
@@ -765,11 +888,19 @@ def transform_drawing_points(
     src_h = float(source_height) if source_height and source_height > 0 else 9.0
     src_aspect = src_w / max(1.0, src_h)
 
-    avg_y = sum(p.y for p in points) / len(points)
+    is_prev_horiz = bool(
+        prev_split is not None
+        and getattr(prev_split, "mode", "vertical_stack") == "horizontal"
+    )
+    avg_axis = (
+        sum(p.x for p in points) / len(points)
+        if is_prev_horiz
+        else sum(p.y for p in points) / len(points)
+    )
     prefer_bottom = bool(
         prev_split is not None
         and prev_split.enabled
-        and avg_y > max(0.15, min(0.85, float(prev_split.topRatio)))
+        and avg_axis > max(0.15, min(0.85, float(prev_split.topRatio)))
     )
 
     out: List[DrawingPoint] = []
@@ -871,3 +1002,98 @@ def project_source_box_to_canvas(
         "w": round(max(0.02, min(1.0 - px0, px1 - px0)), 4),
         "h": round(max(0.02, min(1.0 - py0, py1 - py0)), 4),
     }
+
+
+def canvas_points_to_source(
+    points: List[DrawingPoint],
+    target_aspect: str,
+    source_width: Optional[int] = None,
+    source_height: Optional[int] = None,
+    crop: Optional[VideoCropRect] = None,
+    split_screen: Optional[SplitScreenLayout] = None,
+) -> Tuple[List[DrawingPoint], bool]:
+    """
+    Converts normalized 0.0-1.0 final-canvas drawing coordinates back into
+    raw-source 0.0-1.0 coordinates, returning `(source_points, prefer_bottom_pane)`.
+    """
+    if not points:
+        return [], False
+    canvas_w, canvas_h = resolve_canvas_dimensions(target_aspect)
+    src_w = float(source_width) if source_width and source_width > 0 else 16.0
+    src_h = float(source_height) if source_height and source_height > 0 else 9.0
+    src_aspect = src_w / max(1.0, src_h)
+
+    active_crop = (
+        crop
+        if (crop is not None and crop.start is None and crop.end is None)
+        else None
+    )
+    active_split = (
+        split_screen
+        if (split_screen is not None and split_screen.enabled)
+        else None
+    )
+
+    is_horiz = bool(
+        active_split is not None
+        and getattr(active_split, "mode", "vertical_stack") == "horizontal"
+    )
+    avg_axis = (
+        sum(p.x for p in points) / len(points)
+        if is_horiz
+        else sum(p.y for p in points) / len(points)
+    )
+    prefer_bottom = bool(
+        active_split is not None
+        and avg_axis > max(0.15, min(0.85, float(active_split.topRatio)))
+    )
+
+    src_pts: List[DrawingPoint] = []
+    for pt in points:
+        sx, sy = _canvas_point_to_source(
+            _clamp01(pt.x),
+            _clamp01(pt.y),
+            canvas_w,
+            canvas_h,
+            src_aspect,
+            active_crop,
+            active_split,
+        )
+        src_pts.append(DrawingPoint(x=round(_clamp01(sx), 4), y=round(_clamp01(sy), 4)))
+    return src_pts, prefer_bottom
+
+
+def interpolate_drawing_points_at_time(
+    drawing: DrawingItem,
+    tl_t: float,
+) -> List[DrawingPoint]:
+    """
+    Linearly interpolates keyframed DrawingItem points at timeline second `tl_t`
+    for moving-target overlays, falling back cleanly to static `drawing.points`.
+    """
+    raw_kfs = list(getattr(drawing, "keyframes", None) or [])
+    if len(raw_kfs) < 2:
+        return list(drawing.points)
+    kfs = sorted(raw_kfs, key=lambda k: float(k.t))
+    t = float(tl_t)
+    if t <= float(kfs[0].t):
+        return list(kfs[0].points) if kfs[0].points else list(drawing.points)
+    if t >= float(kfs[-1].t):
+        return list(kfs[-1].points) if kfs[-1].points else list(drawing.points)
+    for idx in range(len(kfs) - 1):
+        a = kfs[idx]
+        b = kfs[idx + 1]
+        if float(a.t) <= t <= float(b.t):
+            if len(a.points) != len(b.points) or not a.points:
+                return list(a.points) if a.points else list(drawing.points)
+            dt = float(b.t) - float(a.t)
+            alpha = (t - float(a.t)) / dt if dt > 1e-4 else 0.0
+            alpha = max(0.0, min(1.0, alpha))
+            return [
+                DrawingPoint(
+                    x=round(_clamp01(float(pa.x) + (float(pb.x) - float(pa.x)) * alpha), 4),
+                    y=round(_clamp01(float(pa.y) + (float(pb.y) - float(pa.y)) * alpha), 4),
+                )
+                for pa, pb in zip(a.points, b.points)
+            ]
+    return list(drawing.points)

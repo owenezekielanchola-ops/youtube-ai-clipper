@@ -102,7 +102,11 @@ def call_nvidia_chat(
     }
 
     payload = dict(base_payload)
-    if enable_thinking is False:
+    low_id = (model_id or "").lower()
+    effective_thinking = enable_thinking
+    if effective_thinking is None and any(tok in low_id for tok in ("reasoning", "-r1", "thinking")):
+        effective_thinking = False
+    if effective_thinking is False:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     with httpx.Client(timeout=timeout) as client:
@@ -113,7 +117,7 @@ def call_nvidia_chat(
         )
         # Some NIM models reject chat_template_kwargs with 400/422; retry cleanly without it once
         if (
-            enable_thinking is False
+            effective_thinking is False
             and resp.status_code in (400, 422)
         ):
             resp = client.post(

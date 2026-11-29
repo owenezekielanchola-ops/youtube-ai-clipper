@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 from groq import Groq
 
 from services.nvidia_client import fetch_nvidia_model_ids, is_nvidia_configured
@@ -38,9 +39,10 @@ DEFAULT_STT_MODELS: List[str] = [
 ]
 
 DEFAULT_GEMINI_MODELS: List[str] = [
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
 ]
 
 DEFAULT_NVIDIA_VISION_MODELS: List[str] = [
@@ -754,6 +756,7 @@ class ModelRegistry:
                 "not_found",
                 "404",
                 "does not exist",
+                "not found for account",
                 "not found",
                 "unsupported model",
             )
@@ -761,6 +764,10 @@ class ModelRegistry:
         looks_rate_limited = any(
             tok in err_low
             for tok in ("429", "rate_limit", "rate limit", "resource_exhausted", "quota", "too many requests")
+        )
+        looks_timeout = any(
+            tok in err_low
+            for tok in ("504", "deadline_exceeded", "timed out", "timeout", "read operation timed out")
         )
         looks_auth_error = any(
             tok in err_low for tok in ("401", "403", "unauthorized", "invalid api key", "forbidden")
@@ -773,6 +780,8 @@ class ModelRegistry:
                 self.dead_models_until[key] = time.time() + 3600.0
             elif looks_rate_limited:
                 self.cooldown_until[key] = time.time() + 60.0
+            elif looks_timeout:
+                self.cooldown_until[key] = time.time() + 120.0
             elif looks_auth_error:
                 self.cooldown_until[key] = time.time() + 300.0
             else:

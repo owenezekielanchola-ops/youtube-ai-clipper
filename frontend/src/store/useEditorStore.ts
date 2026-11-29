@@ -13,6 +13,7 @@ import type {
   CaptionPreset,
   ChangeCaptionStyleArgs,
   ClipItem,
+  CropKeyframe,
   DrawingItem,
   DrawingPoint,
   DrawingTool,
@@ -203,6 +204,111 @@ function projectTlSpanToNewClips(
   return { start: Number(minS.toFixed(3)), end: Number(maxE.toFixed(3)) };
 }
 
+function sanitizeCropKeyframes(raw: unknown): CropKeyframe[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const cleaned: CropKeyframe[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const t = Number(obj.t);
+    const rx = Number(obj.x);
+    const ry = Number(obj.y);
+    const rw = Number(obj.w);
+    const rh = Number(obj.h);
+    if (
+      !Number.isFinite(t) ||
+      !Number.isFinite(rx) ||
+      !Number.isFinite(ry) ||
+      !Number.isFinite(rw) ||
+      !Number.isFinite(rh)
+    ) {
+      continue;
+    }
+    const x = Math.max(0, Math.min(0.95, Number(rx.toFixed(4))));
+    const y = Math.max(0, Math.min(0.95, Number(ry.toFixed(4))));
+    const w = Math.max(0.05, Math.min(1 - x, Number(rw.toFixed(4))));
+    const h = Math.max(0.05, Math.min(1 - y, Number(rh.toFixed(4))));
+    cleaned.push({ t: Math.max(0, Number(t.toFixed(3))), x, y, w, h });
+  }
+  if (cleaned.length === 0) return undefined;
+  cleaned.sort((a, b) => a.t - b.t);
+  return cleaned;
+}
+
+function sliceCropKeyframes(
+  keyframes: CropKeyframe[] | undefined,
+  winStart: number,
+  winEnd: number,
+): CropKeyframe[] | undefined {
+  if (!keyframes || keyframes.length === 0) return undefined;
+  const filtered = keyframes
+    .filter((kf) => kf.t >= winStart - 0.05 && kf.t <= winEnd + 0.05)
+    .map((kf) => ({
+      ...kf,
+      t: Number(Math.max(winStart, Math.min(winEnd, kf.t)).toFixed(3)),
+    }));
+  return filtered.length >= 2 ? filtered : undefined;
+}
+
+function projectTlPointToNewClips(
+  tlT: number,
+  oldClips: ClipItem[],
+  newClips: ClipItem[],
+): number | null {
+  for (const oc of oldClips) {
+    const ocEnd = oc.timelineStart + oc.duration;
+    if (tlT < oc.timelineStart - 0.02 || tlT > ocEnd + 0.02) continue;
+    const oldSpd = Math.max(0.25, Math.min(4.0, oc.speed ?? 1));
+    const local = Math.max(0, Math.min(oc.duration, tlT - oc.timelineStart));
+    const srcT = oc.sourceStart + local * oldSpd;
+    for (const nc of newClips) {
+      if (srcT < nc.sourceStart - 0.02 || srcT > nc.sourceEnd + 0.02) continue;
+      const newSpd = Math.max(0.25, Math.min(4.0, nc.speed ?? 1));
+      const clampedSrc = Math.max(nc.sourceStart, Math.min(nc.sourceEnd, srcT));
+      return Number(
+        (nc.timelineStart + (clampedSrc - nc.sourceStart) / newSpd).toFixed(3),
+      );
+    }
+  }
+  return null;
+}
+
+function remapCropKeyframes(
+  keyframes: CropKeyframe[] | undefined,
+  oldClips: ClipItem[],
+  newClips: ClipItem[],
+  clampStart?: number,
+  clampEnd?: number,
+): CropKeyframe[] | undefined {
+  if (!keyframes || keyframes.length === 0) return undefined;
+  const mapped: CropKeyframe[] = [];
+  for (const kf of keyframes) {
+    const newT = projectTlPointToNewClips(kf.t, oldClips, newClips);
+    if (newT === null) continue;
+    if (
+      clampStart != null &&
+      clampEnd != null &&
+      (newT < clampStart - 0.05 || newT > clampEnd + 0.05)
+    ) {
+      continue;
+    }
+    const clampedT =
+      clampStart != null && clampEnd != null
+        ? Number(Math.max(clampStart, Math.min(clampEnd, newT)).toFixed(3))
+        : newT;
+    mapped.push({ ...kf, t: clampedT });
+  }
+  if (mapped.length === 0) return undefined;
+  mapped.sort((a, b) => a.t - b.t);
+  const deduped: CropKeyframe[] = [];
+  for (const kf of mapped) {
+    if (deduped.length === 0 || kf.t - deduped[deduped.length - 1].t >= 0.005) {
+      deduped.push(kf);
+    }
+  }
+  return deduped.length >= 2 ? deduped : undefined;
+}
+
 function remapTimelineEffects(
   oldClips: ClipItem[],
   newClips: ClipItem[],
@@ -247,7 +353,24 @@ function remapTimelineEffects(
     }
     if (mapped.start !== d.start || mapped.end !== d.end) {
       drawingsChanged = true;
-      nextDrawings.push({ ...d, start: mapped.start, end: mapped.end });
+      const oldSpan = Math.max(1e-4, d.end - d.start);
+      const newSpan = Math.max(1e-4, mapped.end - mapped.start);
+      const nextKfs =
+        d.keyframes && d.keyframes.length > 0
+          ? d.keyframes.map((kf) => {
+              const rel = Math.max(0, Math.min(1, (kf.t - d.start) / oldSpan));
+              return {
+                t: Number((mapped.start + rel * newSpan).toFixed(3)),
+                points: kf.points,
+              };
+            })
+          : d.keyframes;
+      nextDrawings.push({
+        ...d,
+        start: mapped.start,
+        end: mapped.end,
+        ...(nextKfs ? { keyframes: nextKfs } : {}),
+      });
     } else {
       nextDrawings.push(d);
     }
@@ -282,13 +405,25 @@ function remapTimelineEffects(
     const mappedCrop = projectTlSpanToNewClips(crop.start, crop.end, oldClips, newClips);
     if (!mappedCrop || mappedCrop.end - mappedCrop.start < 0.2) {
       nextCrop = null;
-    } else if (mappedCrop.start !== crop.start || mappedCrop.end !== crop.end) {
-      nextCrop = {
-        ...crop,
-        start: Number(mappedCrop.start.toFixed(2)),
-        end: Number(mappedCrop.end.toFixed(2)),
-      };
+    } else {
+      const nS = Number(mappedCrop.start.toFixed(2));
+      const nE = Number(mappedCrop.end.toFixed(2));
+      const remappedKfs = remapCropKeyframes(crop.keyframes, oldClips, newClips, nS, nE);
+      if (nS !== crop.start || nE !== crop.end || remappedKfs !== crop.keyframes) {
+        nextCrop = {
+          ...crop,
+          start: nS,
+          end: nE,
+          ...(remappedKfs ? { keyframes: remappedKfs } : { keyframes: undefined }),
+        };
+      }
     }
+  } else if (crop && crop.keyframes && crop.keyframes.length > 0) {
+    const remappedKfs = remapCropKeyframes(crop.keyframes, oldClips, newClips);
+    nextCrop = {
+      ...crop,
+      ...(remappedKfs ? { keyframes: remappedKfs } : { keyframes: undefined }),
+    };
   }
 
   let timedCropsChanged = false;
@@ -300,22 +435,45 @@ function remapTimelineEffects(
         timedCropsChanged = true;
         continue;
       }
-      if (mappedTc.start !== tc.start || mappedTc.end !== tc.end) {
+      const nS = Number(mappedTc.start.toFixed(2));
+      const nE = Number(mappedTc.end.toFixed(2));
+      const remappedKfs = remapCropKeyframes(tc.keyframes, oldClips, newClips, nS, nE);
+      if (nS !== tc.start || nE !== tc.end || remappedKfs !== tc.keyframes) {
         timedCropsChanged = true;
         nextTimedCrops.push({
           ...tc,
-          start: Number(mappedTc.start.toFixed(2)),
-          end: Number(mappedTc.end.toFixed(2)),
+          start: nS,
+          end: nE,
+          ...(remappedKfs ? { keyframes: remappedKfs } : { keyframes: undefined }),
         });
       } else {
         nextTimedCrops.push(tc);
       }
+    } else if (tc.keyframes && tc.keyframes.length > 0) {
+      timedCropsChanged = true;
+      const remappedKfs = remapCropKeyframes(tc.keyframes, oldClips, newClips);
+      nextTimedCrops.push({
+        ...tc,
+        ...(remappedKfs ? { keyframes: remappedKfs } : { keyframes: undefined }),
+      });
     } else {
       nextTimedCrops.push(tc);
     }
   }
 
   let nextSplitScreen: SplitScreenLayout | null = splitScreen ?? null;
+  const remapPanelCrop = (
+    c: VideoCropRect,
+    clampS?: number,
+    clampE?: number,
+  ): VideoCropRect => {
+    if (!c.keyframes || c.keyframes.length === 0) return c;
+    const remapped = remapCropKeyframes(c.keyframes, oldClips, newClips, clampS, clampE);
+    return {
+      ...c,
+      ...(remapped ? { keyframes: remapped } : { keyframes: undefined }),
+    };
+  };
   if (splitScreen && splitScreen.start != null && splitScreen.end != null) {
     const mappedSplit = projectTlSpanToNewClips(
       splitScreen.start,
@@ -325,14 +483,61 @@ function remapTimelineEffects(
     );
     if (!mappedSplit || mappedSplit.end - mappedSplit.start < 0.2) {
       nextSplitScreen = null;
-    } else if (
-      mappedSplit.start !== splitScreen.start ||
-      mappedSplit.end !== splitScreen.end
-    ) {
+    } else {
+      const nS = Number(mappedSplit.start.toFixed(2));
+      const nE = Number(mappedSplit.end.toFixed(2));
       nextSplitScreen = {
         ...splitScreen,
-        start: Number(mappedSplit.start.toFixed(2)),
-        end: Number(mappedSplit.end.toFixed(2)),
+        start: nS,
+        end: nE,
+        topCrop: remapPanelCrop(splitScreen.topCrop, nS, nE),
+        bottomCrop: remapPanelCrop(splitScreen.bottomCrop, nS, nE),
+        ...(splitScreen.topPanel
+          ? {
+              topPanel: {
+                ...splitScreen.topPanel,
+                crop: remapPanelCrop(splitScreen.topPanel.crop, nS, nE),
+              },
+            }
+          : {}),
+        ...(splitScreen.bottomPanel
+          ? {
+              bottomPanel: {
+                ...splitScreen.bottomPanel,
+                crop: remapPanelCrop(splitScreen.bottomPanel.crop, nS, nE),
+              },
+            }
+          : {}),
+      };
+    }
+  } else if (splitScreen && splitScreen.enabled) {
+    const hasAnyPanelKfs = Boolean(
+      splitScreen.topCrop?.keyframes?.length ||
+        splitScreen.bottomCrop?.keyframes?.length ||
+        splitScreen.topPanel?.crop?.keyframes?.length ||
+        splitScreen.bottomPanel?.crop?.keyframes?.length,
+    );
+    if (hasAnyPanelKfs) {
+      nextSplitScreen = {
+        ...splitScreen,
+        topCrop: remapPanelCrop(splitScreen.topCrop),
+        bottomCrop: remapPanelCrop(splitScreen.bottomCrop),
+        ...(splitScreen.topPanel
+          ? {
+              topPanel: {
+                ...splitScreen.topPanel,
+                crop: remapPanelCrop(splitScreen.topPanel.crop),
+              },
+            }
+          : {}),
+        ...(splitScreen.bottomPanel
+          ? {
+              bottomPanel: {
+                ...splitScreen.bottomPanel,
+                crop: remapPanelCrop(splitScreen.bottomPanel.crop),
+              },
+            }
+          : {}),
       };
     }
   }
@@ -401,6 +606,7 @@ function normalizeSplitPanel(
       : null;
   const sourceId = String(obj.sourceId ?? obj.source_id ?? fallbackSourceId) || 'primary';
   const fitRaw = cropRaw?.fitMode ?? cropRaw?.fit_mode ?? obj.fitMode ?? obj.fit_mode;
+  const cropKfs = cropRaw ? sanitizeCropKeyframes(cropRaw.keyframes) : undefined;
   const parsedCrop: VideoCropRect = cropRaw
     ? {
         x: Number(cropRaw.x ?? fallbackCrop.x ?? 0),
@@ -408,6 +614,7 @@ function normalizeSplitPanel(
         w: Number(cropRaw.w ?? fallbackCrop.w ?? 1),
         h: Number(cropRaw.h ?? fallbackCrop.h ?? 1),
         fitMode: fitRaw === 'contain' ? 'contain' : 'cover',
+        ...(cropKfs ? { keyframes: cropKfs } : {}),
       }
     : {
         ...fallbackCrop,
@@ -1087,15 +1294,32 @@ export const useEditorStore = create<EditorStoreState>()(
           const nextClips = recalculateTimeline(rawClips);
           const curCrop = state.project.workspaceState.crop;
           const nextCrop =
-            curCrop && curCrop.start != null && curCrop.end != null ? null : (curCrop ?? null);
+            curCrop && curCrop.start != null && curCrop.end != null
+              ? null
+              : curCrop
+                ? { ...curCrop, keyframes: undefined }
+                : null;
           const nextTimedCrops = (state.project.workspaceState.timedCrops ?? []).filter(
             (tc) => tc.start == null || tc.end == null,
           );
           const curSplit = state.project.workspaceState.splitScreen;
+          const stripPanelKfs = (c: VideoCropRect): VideoCropRect => ({ ...c, keyframes: undefined });
           const nextSplit =
             curSplit && curSplit.start != null && curSplit.end != null
               ? null
-              : (curSplit ?? null);
+              : curSplit
+                ? {
+                    ...curSplit,
+                    topCrop: stripPanelKfs(curSplit.topCrop),
+                    bottomCrop: stripPanelKfs(curSplit.bottomCrop),
+                    ...(curSplit.topPanel
+                      ? { topPanel: { ...curSplit.topPanel, crop: stripPanelKfs(curSplit.topPanel.crop) } }
+                      : {}),
+                    ...(curSplit.bottomPanel
+                      ? { bottomPanel: { ...curSplit.bottomPanel, crop: stripPanelKfs(curSplit.bottomPanel.crop) } }
+                      : {}),
+                  }
+                : null;
           return {
             selectedZoomId: null,
             selectedDrawingId: null,
@@ -2712,13 +2936,19 @@ export const useEditorStore = create<EditorStoreState>()(
           ) {
             return state;
           }
-          const x = Math.max(0, Math.min(0.9, Number(rawX.toFixed(4))));
-          const y = Math.max(0, Math.min(0.9, Number(rawY.toFixed(4))));
-          const w = Math.max(0.1, Math.min(1 - x, Number(rawW.toFixed(4))));
-          const h = Math.max(0.1, Math.min(1 - y, Number(rawH.toFixed(4))));
+          const x = Math.max(0, Math.min(0.95, Number(rawX.toFixed(4))));
+          const y = Math.max(0, Math.min(0.95, Number(rawY.toFixed(4))));
+          const w = Math.max(0.05, Math.min(1 - x, Number(rawW.toFixed(4))));
+          const h = Math.max(0.05, Math.min(1 - y, Number(rawH.toFixed(4))));
           const fitMode = crop.fitMode === 'cover' ? 'cover' : 'contain';
+          const keyframes = sanitizeCropKeyframes(crop.keyframes);
           const isFullFrame =
-            x <= 0.005 && y <= 0.005 && w >= 0.99 && h >= 0.99 && fitMode === 'contain';
+            x <= 0.005 &&
+            y <= 0.005 &&
+            w >= 0.99 &&
+            h >= 0.99 &&
+            fitMode === 'contain' &&
+            (!keyframes || keyframes.length < 2);
           const hasTimeWindow =
             crop.start != null &&
             crop.end != null &&
@@ -2739,19 +2969,24 @@ export const useEditorStore = create<EditorStoreState>()(
                 continue;
               }
               if (tStart - existing.start >= 0.2) {
+                const leftKfs = sliceCropKeyframes(existing.keyframes, existing.start, tStart);
                 nextTimedCrops.push({
                   ...existing,
                   end: Number(tStart.toFixed(2)),
+                  ...(leftKfs ? { keyframes: leftKfs } : { keyframes: undefined }),
                 });
               }
               if (existing.end - tEnd >= 0.2) {
+                const rightKfs = sliceCropKeyframes(existing.keyframes, tEnd, existing.end);
                 nextTimedCrops.push({
                   ...existing,
                   start: Number(tEnd.toFixed(2)),
+                  ...(rightKfs ? { keyframes: rightKfs } : { keyframes: undefined }),
                 });
               }
             }
             if (!isFullFrame) {
+              const winKfs = sliceCropKeyframes(keyframes, tStart, tEnd) ?? keyframes;
               nextTimedCrops.push({
                 x,
                 y,
@@ -2760,6 +2995,7 @@ export const useEditorStore = create<EditorStoreState>()(
                 fitMode,
                 start: tStart,
                 end: tEnd,
+                ...(winKfs ? { keyframes: winKfs } : {}),
               });
             }
             nextTimedCrops.sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
@@ -2775,7 +3011,7 @@ export const useEditorStore = create<EditorStoreState>()(
           }
           const nextCrop: VideoCropRect | null = isFullFrame
             ? null
-            : { x, y, w, h, fitMode };
+            : { x, y, w, h, fitMode, ...(keyframes ? { keyframes } : {}) };
           const nextBaseCrop = nextCrop;
           const baseChanged =
             !prevBaseSplit &&
@@ -3083,7 +3319,10 @@ export const useEditorStore = create<EditorStoreState>()(
             ...state.project,
             workspaceState: {
               ...state.project.workspaceState,
-              timedCrops: crops,
+              timedCrops: crops.map((c) => {
+                const kfs = sanitizeCropKeyframes(c.keyframes);
+                return kfs ? { ...c, keyframes: kfs } : { ...c, keyframes: undefined };
+              }),
             },
           },
         })),
@@ -3383,6 +3622,26 @@ export const useEditorStore = create<EditorStoreState>()(
                         { x: 0.25, y: 0.28 },
                         { x: 0.5, y: 0.48 },
                       ];
+                const rawKfs = Array.isArray(args.keyframes) ? args.keyframes : [];
+                const parsedKfs = rawKfs
+                  .map((kfRaw) => {
+                    if (!kfRaw || typeof kfRaw !== 'object') return null;
+                    const kfObj = kfRaw as Record<string, unknown>;
+                    const tVal = Number(kfObj.t ?? start);
+                    const kPtsRaw = Array.isArray(kfObj.points) ? kfObj.points : [];
+                    const kPts = kPtsRaw
+                      .map((p) => {
+                        const obj = p as Record<string, unknown>;
+                        return {
+                          x: Math.max(0, Math.min(1, Number(obj?.x ?? 0.5))),
+                          y: Math.max(0, Math.min(1, Number(obj?.y ?? 0.5))),
+                        };
+                      })
+                      .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+                    if (!Number.isFinite(tVal) || kPts.length < 2) return null;
+                    return { t: Number(tVal.toFixed(3)), points: kPts };
+                  })
+                  .filter((k): k is { t: number; points: { x: number; y: number }[] } => k !== null);
                 const color = String(args.color || '#EF4444');
                 const strokeWidth = Number(args.stroke_width ?? args.strokeWidth ?? 6);
                 const opacity = Number(args.opacity ?? 1.0);
@@ -3391,6 +3650,7 @@ export const useEditorStore = create<EditorStoreState>()(
                   end,
                   tool,
                   points,
+                  ...(parsedKfs.length >= 2 ? { keyframes: parsedKfs } : {}),
                   color,
                   strokeWidth,
                   opacity,
@@ -3531,11 +3791,21 @@ export const useEditorStore = create<EditorStoreState>()(
                       : !isReset && (targetAspect === '9:16' || targetAspect === '1:1')
                         ? 'cover'
                         : 'contain';
+                const keyframes = sanitizeCropKeyframes(args.keyframes);
                 const hasTimedWindow = start !== undefined && end !== undefined && end > start + 0.1;
-                if (isReset && !hasTimedWindow) {
+                if (isReset && !hasTimedWindow && !keyframes) {
                   store.reset_video_crop();
                 } else {
-                  store.set_video_crop({ x, y, w, h, start, end, fitMode });
+                  store.set_video_crop({
+                    x,
+                    y,
+                    w,
+                    h,
+                    start,
+                    end,
+                    fitMode,
+                    ...(keyframes ? { keyframes } : {}),
+                  });
                   if (!isReset && hasTimedWindow && start !== undefined) {
                     store.setPlayheadPosition(start);
                   }
@@ -3564,6 +3834,7 @@ export const useEditorStore = create<EditorStoreState>()(
                     raw && typeof raw === 'object'
                       ? (raw as Record<string, unknown>)
                       : {};
+                  const kfs = sanitizeCropKeyframes(obj.keyframes);
                   return {
                     x: Number(obj.x ?? 0),
                     y: Number(obj.y ?? fallbackY),
@@ -3571,6 +3842,7 @@ export const useEditorStore = create<EditorStoreState>()(
                     h: Number(obj.h ?? 0.5),
                     fitMode:
                       (obj.fit_mode ?? obj.fitMode) === 'contain' ? 'contain' : 'cover',
+                    ...(kfs ? { keyframes: kfs } : {}),
                   };
                 };
                 const start =
@@ -3620,6 +3892,7 @@ export const useEditorStore = create<EditorStoreState>()(
                     ? (args.crop as Record<string, unknown>)
                     : null;
                 const fitModeArg = args.fit_mode ?? args.fitMode ?? rawCrop?.fit_mode ?? rawCrop?.fitMode;
+                const rawKfs = rawCrop ? sanitizeCropKeyframes(rawCrop.keyframes) : undefined;
                 const parsedCrop: Partial<VideoCropRect> | undefined = rawCrop
                   ? {
                       ...(rawCrop.x != null ? { x: Number(rawCrop.x) } : {}),
@@ -3627,6 +3900,7 @@ export const useEditorStore = create<EditorStoreState>()(
                       ...(rawCrop.w != null ? { w: Number(rawCrop.w) } : {}),
                       ...(rawCrop.h != null ? { h: Number(rawCrop.h) } : {}),
                       ...(fitModeArg ? { fitMode: fitModeArg === 'contain' ? 'contain' : 'cover' } : {}),
+                      ...(rawKfs ? { keyframes: rawKfs } : {}),
                     }
                   : fitModeArg
                     ? { fitMode: fitModeArg === 'contain' ? 'contain' : 'cover' }
@@ -3653,22 +3927,38 @@ export const useEditorStore = create<EditorStoreState>()(
                 const rawList = Array.isArray(args.crops) ? args.crops : [];
                 const parsedCrops: VideoCropRect[] = rawList
                   .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-                  .map((item) => ({
-                    x: Number(item.x ?? 0),
-                    y: Number(item.y ?? 0),
-                    w: Number(item.w ?? 1),
-                    h: Number(item.h ?? 1),
-                    start:
+                  .map((item) => {
+                    const rx = Number(item.x ?? 0);
+                    const ry = Number(item.y ?? 0);
+                    const rw = Number(item.w ?? 1);
+                    const rh = Number(item.h ?? 1);
+                    const x = Number.isFinite(rx) ? Math.max(0, Math.min(0.95, Number(rx.toFixed(4)))) : 0;
+                    const y = Number.isFinite(ry) ? Math.max(0, Math.min(0.95, Number(ry.toFixed(4)))) : 0;
+                    const w = Number.isFinite(rw) ? Math.max(0.05, Math.min(1 - x, Number(rw.toFixed(4)))) : 1 - x;
+                    const h = Number.isFinite(rh) ? Math.max(0.05, Math.min(1 - y, Number(rh.toFixed(4)))) : 1 - y;
+                    const start =
                       item.start != null && Number.isFinite(Number(item.start))
-                        ? Number(item.start)
-                        : undefined,
-                    end:
+                        ? Math.max(0, Number(Number(item.start).toFixed(2)))
+                        : undefined;
+                    const end =
                       item.end != null && Number.isFinite(Number(item.end))
-                        ? Number(item.end)
-                        : undefined,
-                    fitMode:
-                      (item.fit_mode ?? item.fitMode) === 'cover' ? 'cover' : 'contain',
-                  }));
+                        ? Math.max(0, Number(Number(item.end).toFixed(2)))
+                        : undefined;
+                    const keyframes = sanitizeCropKeyframes(item.keyframes);
+                    return {
+                      x,
+                      y,
+                      w,
+                      h,
+                      start,
+                      end,
+                      fitMode:
+                        (item.fit_mode ?? item.fitMode) === 'cover' ? 'cover' : 'contain',
+                      ...(keyframes ? { keyframes } : {}),
+                    } as VideoCropRect;
+                  })
+                  .filter((c) => c.start != null && c.end != null && c.end > c.start + 0.05)
+                  .sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
                 store.set_timed_crops(parsedCrops);
                 summary = `Applied ${parsedCrops.length} timed crop region(s)`;
                 break;

@@ -1,4 +1,5 @@
 import asyncio
+import math
 import re
 import shutil
 import subprocess
@@ -82,20 +83,82 @@ def _scale_for_fit(out_w: int, out_h: int, fit_mode: str = "contain") -> str:
     )
 
 
+def _piecewise_linear_crop_expr(times: List[float], vals: List[float]) -> str:
+    """Builds an FFmpeg piecewise-linear expression clamped to endpoints."""
+    expr = f"{vals[-1]:.4f}"
+    for i in range(len(times) - 2, -1, -1):
+        t0, t1 = times[i], times[i + 1]
+        v0, v1 = vals[i], vals[i + 1]
+        dt = max(1e-3, t1 - t0)
+        dv = v1 - v0
+        if abs(dv) < 1e-4:
+            seg = f"{v0:.4f}"
+        else:
+            seg = f"({v0:.4f}+({dv:.4f})*(t-{t0:.3f})/{dt:.3f})"
+        expr = f"if(lt(t,{t1:.3f}),{seg},{expr})"
+    return f"if(lt(t,{times[0]:.3f}),{vals[0]:.4f},{expr})"
+
+
+def _safe_finite(val: Any, default: float) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _crop_filter_expr(crop: Optional[VideoCropRect]) -> Optional[str]:
     if crop is None:
         return None
-    cx = max(0.0, min(0.95, float(crop.x)))
-    cy = max(0.0, min(0.95, float(crop.y)))
-    cw = max(0.05, min(1.0 - cx, float(crop.w)))
-    ch = max(0.05, min(1.0 - cy, float(crop.h)))
+    raw_kfs = list(getattr(crop, "keyframes", None) or [])
+    if len(raw_kfs) >= 2:
+        sorted_kfs = sorted(raw_kfs, key=lambda k: _safe_finite(k.t, 0.0))
+        dedup_kfs = []
+        for k in sorted_kfs:
+            kt = max(0.0, _safe_finite(k.t, 0.0))
+            if not dedup_kfs or kt - float(dedup_kfs[-1].t) >= 0.005:
+                dedup_kfs.append(k)
+        if len(dedup_kfs) >= 2:
+            ws = sorted(max(0.05, min(1.0, _safe_finite(k.w, 1.0))) for k in dedup_kfs)
+            hs = sorted(max(0.05, min(1.0, _safe_finite(k.h, 1.0))) for k in dedup_kfs)
+            mid = len(dedup_kfs) // 2
+            cw = ws[mid]
+            ch = hs[mid]
+            if cw < 0.998 or ch < 0.998:
+                times: List[float] = []
+                xs: List[float] = []
+                ys: List[float] = []
+                for k in dedup_kfs:
+                    kx = max(0.0, min(0.95, _safe_finite(k.x, 0.0)))
+                    ky = max(0.0, min(0.95, _safe_finite(k.y, 0.0)))
+                    kw = max(0.05, min(1.0 - kx, _safe_finite(k.w, 1.0)))
+                    kh = max(0.05, min(1.0 - ky, _safe_finite(k.h, 1.0)))
+                    kcx = kx + kw * 0.5
+                    kcy = ky + kh * 0.5
+                    adj_x = max(0.0, min(1.0 - cw, kcx - cw * 0.5))
+                    adj_y = max(0.0, min(1.0 - ch, kcy - ch * 0.5))
+                    times.append(max(0.0, _safe_finite(k.t, 0.0)))
+                    xs.append(adj_x)
+                    ys.append(adj_y)
+                x_expr = _piecewise_linear_crop_expr(times, xs)
+                y_expr = _piecewise_linear_crop_expr(times, ys)
+                return (
+                    f"crop=w='max(2,min(trunc(iw/2)*2,max(16,trunc(iw*{cw:.4f}/2)*2)))':"
+                    f"h='max(2,min(trunc(ih/2)*2,max(16,trunc(ih*{ch:.4f}/2)*2)))':"
+                    f"x='min(iw-ow,max(0,trunc(iw*({x_expr})/2)*2))':"
+                    f"y='min(ih-oh,max(0,trunc(ih*({y_expr})/2)*2))'"
+                )
+    cx = max(0.0, min(0.95, _safe_finite(crop.x, 0.0)))
+    cy = max(0.0, min(0.95, _safe_finite(crop.y, 0.0)))
+    cw = max(0.05, min(1.0 - cx, _safe_finite(crop.w, 1.0)))
+    ch = max(0.05, min(1.0 - cy, _safe_finite(crop.h, 1.0)))
     if cx <= 0.002 and cy <= 0.002 and cw >= 0.998 and ch >= 0.998:
         return None
     return (
-        f"crop=w='max(16,trunc(iw*{cw:.4f}/2)*2)':"
-        f"h='max(16,trunc(ih*{ch:.4f}/2)*2)':"
-        f"x='trunc(iw*{cx:.4f}/2)*2':"
-        f"y='trunc(ih*{cy:.4f}/2)*2'"
+        f"crop=w='max(2,min(trunc(iw/2)*2,max(16,trunc(iw*{cw:.4f}/2)*2)))':"
+        f"h='max(2,min(trunc(ih/2)*2,max(16,trunc(ih*{ch:.4f}/2)*2)))':"
+        f"x='min(iw-ow,max(0,trunc(iw*{cx:.4f}/2)*2))':"
+        f"y='min(ih-oh,max(0,trunc(ih*{cy:.4f}/2)*2))'"
     )
 
 
@@ -211,7 +274,7 @@ def _build_vf_filter(
     prefix_filters: List[str] = []
     spd = max(0.25, min(4.0, float(clip_speed or 1.0)))
     if abs(spd - 1.0) > 0.01:
-        prefix_filters.append(f"setpts=PTS/{spd:.6f}")
+        prefix_filters.append(f"setpts=(PTS-STARTPTS)/{spd:.6f}")
 
     out_w, out_h = resolve_canvas_dimensions(aspect_ratio)
 
@@ -485,16 +548,44 @@ def _build_dual_source_filter_complex(
     active_sfx: Optional[List[Dict[str, Any]]] = None,
     zooms: Optional[List[ZoomEffectItem]] = None,
     clip_speed: float = 1.0,
+    crop: Optional[VideoCropRect] = None,
+    timed_crops: Optional[List[VideoCropRect]] = None,
 ) -> tuple[List[str], str]:
     """
     Builds FFmpeg extra `-i` inputs and `-filter_complex` for 2-panel splits where
-    topPanel and/or bottomPanel reference a secondary video file.
+    topPanel and/or bottomPanel reference a secondary video file (supporting timed
+    split windows and overlapping timed crops in parity with single-source render).
     """
     out_w, out_h = resolve_canvas_dimensions(aspect_ratio)
     top_ratio = max(0.15, min(0.85, float(split_screen.topRatio)))
     is_horiz = getattr(split_screen, "mode", "vertical_stack") == "horizontal"
     top_src_id, _, _ = get_split_panel_spec(split_screen, "top")
     bot_src_id, _, _ = get_split_panel_spec(split_screen, "bottom")
+
+    base_crop: Optional[VideoCropRect] = None
+    active_timed_crops: List[VideoCropRect] = []
+    if crop is not None:
+        if (
+            crop.start is not None
+            and crop.end is not None
+            and float(crop.end) > float(crop.start) + 0.05
+        ):
+            active_timed_crops.append(crop)
+        else:
+            base_crop = crop
+    for tc in timed_crops or []:
+        if (
+            tc.start is not None
+            and tc.end is not None
+            and float(tc.end) > float(tc.start) + 0.05
+        ):
+            active_timed_crops.append(tc)
+
+    split_is_timed = bool(
+        split_screen.start is not None
+        and split_screen.end is not None
+        and float(split_screen.end) > float(split_screen.start) + 0.05
+    )
 
     extra_inputs: List[str] = []
     sec_input_idx: Dict[str, int] = {}
@@ -509,27 +600,30 @@ def _build_dual_source_filter_complex(
     spd = max(0.25, min(4.0, float(clip_speed or 1.0)))
     dur = max(0.2, float(total_duration))
 
-    # Normalize primary video stream
-    prim_pts = f"setpts=PTS/{spd:.6f}," if abs(spd - 1.0) > 0.01 else "setpts=PTS-STARTPTS,"
+    # Normalize primary video stream and fan out to split panels, timed base, and timed crops
+    prim_pts = f"setpts=(PTS-STARTPTS)/{spd:.6f}," if abs(spd - 1.0) > 0.01 else "setpts=PTS-STARTPTS,"
     top_uses_prim = top_src_id == "primary" or top_src_id not in sec_input_idx
     bot_uses_prim = bot_src_id == "primary" or bot_src_id not in sec_input_idx
-    if top_uses_prim and bot_uses_prim:
-        parts.append(f"[0:v]{prim_pts}fps=30,split[_prim_t][_prim_b]")
-        top_in_pad = "[_prim_t]"
-        bot_in_pad = "[_prim_b]"
-    elif top_uses_prim:
-        parts.append(f"[0:v]{prim_pts}fps=30[_prim_t]")
-        top_in_pad = "[_prim_t]"
-        sidx = sec_input_idx[bot_src_id]
-        parts.append(f"[{sidx}:v]trim=duration={dur:.3f},setpts=PTS-STARTPTS,fps=30[_sec_b]")
-        bot_in_pad = "[_sec_b]"
-    elif bot_uses_prim:
-        parts.append(f"[0:v]{prim_pts}fps=30[_prim_b]")
-        bot_in_pad = "[_prim_b]"
-        sidx = sec_input_idx[top_src_id]
-        parts.append(f"[{sidx}:v]trim=duration={dur:.3f},setpts=PTS-STARTPTS,fps=30[_sec_t]")
-        top_in_pad = "[_sec_t]"
-    else:
+
+    prim_pads: List[str] = []
+    if top_uses_prim:
+        prim_pads.append("[_prim_t]")
+    if bot_uses_prim:
+        prim_pads.append("[_prim_b]")
+    if split_is_timed:
+        prim_pads.append("[_prim_base]")
+    for ov_i in range(len(active_timed_crops)):
+        prim_pads.append(f"[_s_ov{ov_i}]")
+
+    if len(prim_pads) == 1:
+        parts.append(f"[0:v]{prim_pts}fps=30{prim_pads[0]}")
+    elif len(prim_pads) > 1:
+        parts.append(f"[0:v]{prim_pts}fps=30,split={len(prim_pads)}{''.join(prim_pads)}")
+
+    top_in_pad = "[_prim_t]" if top_uses_prim else "[_sec_t]"
+    bot_in_pad = "[_prim_b]" if bot_uses_prim else "[_sec_b]"
+
+    if not top_uses_prim and not bot_uses_prim:
         if top_src_id == bot_src_id:
             sidx = sec_input_idx[top_src_id]
             parts.append(f"[{sidx}:v]trim=duration={dur:.3f},setpts=PTS-STARTPTS,fps=30,split[_sec_t][_sec_b]")
@@ -538,8 +632,12 @@ def _build_dual_source_filter_complex(
             sidx_b = sec_input_idx[bot_src_id]
             parts.append(f"[{sidx_t}:v]trim=duration={dur:.3f},setpts=PTS-STARTPTS,fps=30[_sec_t]")
             parts.append(f"[{sidx_b}:v]trim=duration={dur:.3f},setpts=PTS-STARTPTS,fps=30[_sec_b]")
-        top_in_pad = "[_sec_t]"
-        bot_in_pad = "[_sec_b]"
+    elif not top_uses_prim:
+        sidx = sec_input_idx[top_src_id]
+        parts.append(f"[{sidx}:v]trim=duration={dur:.3f},setpts=PTS-STARTPTS,fps=30[_sec_t]")
+    elif not bot_uses_prim:
+        sidx = sec_input_idx[bot_src_id]
+        parts.append(f"[{sidx}:v]trim=duration={dur:.3f},setpts=PTS-STARTPTS,fps=30[_sec_b]")
 
     if is_horiz:
         left_w = max(2, (int(round(out_w * top_ratio)) // 2) * 2)
@@ -563,7 +661,43 @@ def _build_dual_source_filter_complex(
 
     parts.append(f"{top_in_pad}{top_chain}[_sp_t]")
     parts.append(f"{bot_in_pad}{bot_chain}[_sp_b]")
-    parts.append(f"[_sp_t][_sp_b]{stack_filter},{tail_str}[vout]")
+
+    overlays: List[tuple[float, float, str]] = []
+    if split_is_timed:
+        ss_s = max(0.0, float(split_screen.start or 0.0))
+        ss_e = max(ss_s + 0.05, float(split_screen.end or 0.0))
+        overlays.append((ss_s, ss_e, "__SPLIT__"))
+    for ov_i, tc in enumerate(active_timed_crops):
+        cs = max(0.0, float(tc.start or 0.0))
+        ce = max(cs + 0.05, float(tc.end or 0.0))
+        overlays.append((cs, ce, f"__TC_{ov_i}__"))
+
+    if not overlays:
+        parts.append(f"[_sp_t][_sp_b]{stack_filter},{tail_str}[vout]")
+    else:
+        if split_is_timed:
+            base_chain = _build_crop_scale_chain(out_w, out_h, base_crop, default_fit="contain")
+            parts.append(f"[_prim_base]{base_chain}[_v0]")
+        else:
+            parts.append(f"[_sp_t][_sp_b]{stack_filter}[_v0]")
+
+        num_ov = len(overlays)
+        for ov_idx, (ov_s, ov_e, ov_kind) in enumerate(overlays):
+            if ov_kind == "__SPLIT__":
+                parts.append(f"[_sp_t][_sp_b]{stack_filter}[_ov_src{ov_idx}]")
+            else:
+                tc_i = int(ov_kind[len("__TC_") : -2])
+                tc_chain = _build_crop_scale_chain(out_w, out_h, active_timed_crops[tc_i], default_fit="contain")
+                parts.append(f"[_s_ov{tc_i}]{tc_chain}[_ov_src{ov_idx}]")
+            enable_expr = f"between(t,{ov_s:.3f},{ov_e:.3f})"
+            if ov_idx == num_ov - 1:
+                parts.append(
+                    f"[_v{ov_idx}][_ov_src{ov_idx}]overlay=0:0:eof_action=pass:enable='{enable_expr}',{tail_str}[vout]"
+                )
+            else:
+                parts.append(
+                    f"[_v{ov_idx}][_ov_src{ov_idx}]overlay=0:0:eof_action=pass:enable='{enable_expr}'[_v{ov_idx + 1}]"
+                )
 
     # Audio graph: base primary audio (or anullsrc) + optional secondary panel audio + optional SFX
     audio_pads: List[str] = []
@@ -698,6 +832,10 @@ def _render_sync(
     if not source_mp4.exists():
         raise FileNotFoundError(f"Source MP4 not found at {source_mp4}")
 
+    clips = project_state.tracks.clips
+    if not clips:
+        raise ValueError("Cannot export an empty timeline with 0 clips.")
+
     exports_dir = (workspace_dir / "exports").resolve()
     exports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -707,16 +845,11 @@ def _render_sync(
         raise ValueError("Invalid export work directory.")
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    clips = project_state.tracks.clips
-    if not clips:
-        raise ValueError("Cannot export an empty timeline with 0 clips.")
-
     ratio = project_state.workspaceState.targetAspectRatio
     has_captions = len(project_state.tracks.captions) > 0
     has_overlay = bool((project_state.workspaceState.overlayText or "").strip())
     has_drawings = len(project_state.tracks.drawings) > 0
     needs_ass = has_captions or has_overlay or has_drawings
-    has_audio = _has_audio_stream(source_mp4, ffmpeg_bin)
     sfx_dir = (workspace_dir / "sfx").resolve()
     exported_files: List[Dict[str, str]] = []
 
@@ -724,6 +857,7 @@ def _render_sync(
         asyncio.run_coroutine_threadsafe(progress_cb(pct, msg), loop)
 
     try:
+        has_audio = _has_audio_stream(source_mp4, ffmpeg_bin)
         emit(5, "Preparing sequential low-RAM export...")
 
         if export_mode == "individual":
@@ -775,20 +909,36 @@ def _render_sync(
                 def _localize_crop(c: Optional[VideoCropRect]) -> Optional[VideoCropRect]:
                     if c is None:
                         return None
+                    raw_kfs = list(getattr(c, "keyframes", None) or [])
                     if c.start is not None and c.end is not None:
                         ov_s = max(clip.timelineStart, float(c.start))
                         ov_e = min(clip.timelineStart + standalone_dur, float(c.end))
                         if ov_e <= ov_s + 0.05:
                             return None
+                        loc_s = round(ov_s - clip.timelineStart, 3)
+                        loc_e = round(ov_e - clip.timelineStart, 3)
+                        loc_kfs = [
+                            k.model_copy(update={"t": round(max(loc_s, min(loc_e, float(k.t) - clip.timelineStart)), 3)})
+                            for k in raw_kfs
+                            if ov_s - 0.05 <= float(k.t) <= ov_e + 0.05
+                        ]
                         return VideoCropRect(
                             x=c.x,
                             y=c.y,
                             w=c.w,
                             h=c.h,
                             fitMode=c.fitMode,
-                            start=round(ov_s - clip.timelineStart, 3),
-                            end=round(ov_e - clip.timelineStart, 3),
+                            start=loc_s,
+                            end=loc_e,
+                            keyframes=loc_kfs if len(loc_kfs) >= 2 else [],
                         )
+                    if raw_kfs:
+                        loc_kfs = [
+                            k.model_copy(update={"t": round(max(0.0, min(standalone_dur, float(k.t) - clip.timelineStart)), 3)})
+                            for k in raw_kfs
+                            if clip.timelineStart - 0.05 <= float(k.t) <= clip.timelineStart + standalone_dur + 0.05
+                        ]
+                        return c.model_copy(update={"keyframes": loc_kfs if len(loc_kfs) >= 2 else []})
                     return c
 
                 local_crop = _localize_crop(project_state.workspaceState.crop)
@@ -800,6 +950,42 @@ def _render_sync(
                     )
                     if lc is not None
                 ]
+                def _localize_panel_crop(c: VideoCropRect) -> VideoCropRect:
+                    raw_kfs = list(getattr(c, "keyframes", None) or [])
+                    if not raw_kfs:
+                        return c
+                    loc_kfs = [
+                        k.model_copy(update={"t": round(max(0.0, min(standalone_dur, float(k.t) - clip.timelineStart)), 3)})
+                        for k in raw_kfs
+                        if clip.timelineStart - 0.05 <= float(k.t) <= clip.timelineStart + standalone_dur + 0.05
+                    ]
+                    return c.model_copy(update={"keyframes": loc_kfs if len(loc_kfs) >= 2 else []})
+
+                def _localize_split(ss: SplitScreenLayout, loc_s: Optional[float], loc_e: Optional[float]) -> SplitScreenLayout:
+                    loc_top_c = _localize_panel_crop(ss.topCrop)
+                    loc_bot_c = _localize_panel_crop(ss.bottomCrop)
+                    loc_top_p = (
+                        ss.topPanel.model_copy(update={"crop": _localize_panel_crop(ss.topPanel.crop)})
+                        if ss.topPanel is not None
+                        else None
+                    )
+                    loc_bot_p = (
+                        ss.bottomPanel.model_copy(update={"crop": _localize_panel_crop(ss.bottomPanel.crop)})
+                        if ss.bottomPanel is not None
+                        else None
+                    )
+                    return SplitScreenLayout(
+                        enabled=True,
+                        mode=ss.mode,
+                        topRatio=ss.topRatio,
+                        topCrop=loc_top_c,
+                        bottomCrop=loc_bot_c,
+                        topPanel=loc_top_p,
+                        bottomPanel=loc_bot_p,
+                        start=loc_s,
+                        end=loc_e,
+                    )
+
                 raw_split = project_state.workspaceState.splitScreen
                 local_split: Optional[SplitScreenLayout] = None
                 if raw_split is not None and raw_split.enabled:
@@ -807,19 +993,13 @@ def _render_sync(
                         ov_s = max(clip.timelineStart, float(raw_split.start))
                         ov_e = min(clip.timelineStart + standalone_dur, float(raw_split.end))
                         if ov_e > ov_s + 0.05:
-                            local_split = SplitScreenLayout(
-                                enabled=True,
-                                mode=raw_split.mode,
-                                topRatio=raw_split.topRatio,
-                                topCrop=raw_split.topCrop,
-                                bottomCrop=raw_split.bottomCrop,
-                                topPanel=raw_split.topPanel,
-                                bottomPanel=raw_split.bottomPanel,
-                                start=round(ov_s - clip.timelineStart, 3),
-                                end=round(ov_e - clip.timelineStart, 3),
+                            local_split = _localize_split(
+                                raw_split,
+                                round(ov_s - clip.timelineStart, 3),
+                                round(ov_e - clip.timelineStart, 3),
                             )
                     else:
-                        local_split = raw_split
+                        local_split = _localize_split(raw_split, None, None)
 
                 local_sfx = _collect_active_sfx(
                     project_state.tracks.sfx, sfx_dir, clip.timelineStart, standalone_dur
@@ -878,6 +1058,8 @@ def _render_sync(
                         active_sfx=local_sfx,
                         zooms=local_zooms,
                         clip_speed=clip_speed,
+                        crop=local_crop,
+                        timed_crops=local_timed_crops,
                     )
                     cmd.extend(extra_in)
                     cmd.extend(["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]"])
@@ -1113,6 +1295,8 @@ def _render_sync(
                 base_audio_filter=merged_audio_af,
                 active_sfx=active_sfx,
                 zooms=project_state.tracks.zooms,
+                crop=project_state.workspaceState.crop,
+                timed_crops=project_state.workspaceState.timedCrops,
             )
             burn_cmd = [
                 ffmpeg_bin,

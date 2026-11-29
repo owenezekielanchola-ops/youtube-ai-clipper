@@ -16,6 +16,7 @@ from schemas import (
     AiEditResponse,
     CaptionItem,
     CaptionStyle,
+    DrawingPoint,
     EditPlan,
     EditPlanCaptionStyle,
     EditPlanGlobalSettings,
@@ -33,13 +34,17 @@ from services.canvas_geometry import (
     compute_crop_iou,
     compute_inset_avoiding_scene_crop,
     get_split_panel_spec,
+    interpolate_crop_at_time,
     is_dual_source_split,
     is_overlapping_split_crops,
     is_overlapping_split_layout,
     normalize_vision_box,
+    project_source_points_to_canvas,
     project_subject_crop_to_panel,
     resolve_canvas_dimensions,
+    transform_drawing_points,
 )
+from services.cv_grounding import analyze_project_clip
 from services.model_registry import (
     get_gemini_models_chain,
     get_nvidia_fast_models_chain,
@@ -64,6 +69,7 @@ from services.transcription import (
 )
 from services.tts_service import materialize_voiceover_tool_call, pick_auto_tts_voice
 from services.visual_planner import (
+    _is_situational_visual_prompt,
     convert_visual_plan_to_tool_calls,
     is_visual_commentary_caption_request,
     plan_visual_edits_with_gemini,
@@ -1325,6 +1331,7 @@ def _enforce_crop_and_zoom_intent(
     visual_plan: Optional[Dict[str, Any]] = None,
     transcript: Optional[Dict[str, Any]] = None,
     director_brief: Optional[Dict[str, Any]] = None,
+    cv_analysis: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[ToolCallSchema], Optional[str]]:
     """
     Guarantees that:
@@ -1744,6 +1751,23 @@ def _enforce_crop_and_zoom_intent(
             return {"x": 0.58, "y": 0.52, "w": 0.42, "h": 0.48}
         eff_ar = parse_requested_aspect_ratio(prompt) or project_state.workspaceState.targetAspectRatio
         out_w, out_h = resolve_canvas_dimensions(eff_ar)
+        cv_src = cv_analysis or (visual_plan.get("cv_grounding") if isinstance(visual_plan, dict) else None)
+        if isinstance(cv_src, dict):
+            cv_box, cv_ins, cv_fa = _resolve_cv_face_or_inset_box(
+                cv_src, query=prompt, prefer_face=True
+            )
+            if cv_box is not None:
+                return project_subject_crop_to_panel(
+                    cv_box,
+                    project_state.sourceVideo.width,
+                    project_state.sourceVideo.height,
+                    out_w,
+                    out_h,
+                    padding=0.0,
+                    inscribe_inside_box=cv_ins,
+                    anchor_x=cv_fa.get("x") if isinstance(cv_fa, dict) else None,
+                    anchor_y=cv_fa.get("y") if isinstance(cv_fa, dict) else None,
+                )
         return project_subject_crop_to_panel(
             {"x": 0.25, "y": 0.05, "w": 0.5, "h": 0.9},
             project_state.sourceVideo.width,
@@ -1790,12 +1814,15 @@ def _enforce_crop_and_zoom_intent(
                     best_ov = ov
                     best_b = mom["target_box"]
             if best_b is not None:
-                return {
+                out_box: Dict[str, Any] = {
                     "x": _to_float(best_b.get("x"), fallback_box["x"]),
                     "y": _to_float(best_b.get("y"), fallback_box["y"]),
                     "w": _to_float(best_b.get("w"), fallback_box["w"]),
                     "h": _to_float(best_b.get("h"), fallback_box["h"]),
                 }
+                if isinstance(best_b.get("keyframes"), list) and len(best_b["keyframes"]) >= 2:
+                    out_box["keyframes"] = list(best_b["keyframes"])
+                return out_box
         return fallback_box
 
     if existing_timed_crops_tc is not None:
@@ -1919,6 +1946,8 @@ def _enforce_crop_and_zoom_intent(
                 )
             else:
                 cs, ce = wins[0]
+                if has_visual_crop_source or is_full0:
+                    c_args0.update(_box_for_window(cs, ce, base_box))
                 c_args0["start"] = cs
                 c_args0["end"] = ce
                 c_args0.setdefault("fit_mode", fit0)
@@ -1934,8 +1963,18 @@ def _enforce_crop_and_zoom_intent(
                     and _to_float(c_args.get("w"), 1.0) >= 0.99
                     and _to_float(c_args.get("h"), 1.0) >= 0.99
                 )
-                if is_full or (has_visual_crop_source and not multi_timed):
-                    c_args.update(base_box)
+                has_kfs = isinstance(c_args.get("keyframes"), list) and len(c_args["keyframes"]) >= 2
+                if is_full or (has_visual_crop_source and not multi_timed and not has_kfs):
+                    if c_args.get("start") is not None and c_args.get("end") is not None:
+                        c_args.update(
+                            _box_for_window(
+                                _to_float(c_args.get("start"), 0.0),
+                                _to_float(c_args.get("end"), 3.0),
+                                base_box,
+                            )
+                        )
+                    else:
+                        c_args.update(base_box)
                 if "fit_mode" not in c_args and "fitMode" not in c_args:
                     c_args["fit_mode"] = eff_crop_fit
                 crop_tc.arguments = c_args
@@ -4544,7 +4583,8 @@ def _run_ai_director(
         f"- Target Aspect Ratio: {project_state.workspaceState.targetAspectRatio}\n"
         f"- Active Split Screen: {project_state.workspaceState.splitScreen.model_dump_json() if project_state.workspaceState.splitScreen else 'None'}\n"
         f"- Active Crop: {project_state.workspaceState.crop.model_dump_json() if project_state.workspaceState.crop else 'None'}\n"
-        f"- Active Zooms: {len(project_state.tracks.zooms)} | Active Captions: {len(project_state.tracks.captions)}\n"
+        f"- Active Timed Crops: {json.dumps([tc.model_dump() for tc in (project_state.workspaceState.timedCrops or [])[:10]])}\n"
+        f"- Active Zooms: {len(project_state.tracks.zooms)} | Active Drawings: {len(project_state.tracks.drawings)} | Active Captions: {len(project_state.tracks.captions)}\n"
         f"- Playhead (TL): {project_state.workspaceState.playheadPosition:.2f}s\n"
         f"- Recent Chat History: {json.dumps(history[-2:] if lightweight else history[-4:])}\n"
         f"- Transcript Snippet:\n{tl_preview}\n\n"
@@ -4600,7 +4640,7 @@ def _run_ai_director(
             def _run_gem(m_id: str = gem_id) -> Dict[str, Any]:
                 client = genai.Client(
                     api_key=gemini_key,
-                    http_options=types.HttpOptions(timeout=8000 if lightweight else 30000),
+                    http_options=types.HttpOptions(timeout=10500 if lightweight else 30000),
                 )
                 resp = client.models.generate_content(
                     model=m_id,
@@ -4744,6 +4784,7 @@ def _run_groq_fast_editor(
             f"- Attached Secondary Videos: {json.dumps([{'id': sv.id, 'name': sv.name, 'duration': sv.duration} for sv in (project_state.secondaryVideos or [])])}\n"
             f"- Current Split Screen: {project_state.workspaceState.splitScreen.model_dump_json() if project_state.workspaceState.splitScreen else 'None'}\n"
             f"- Current Video Crop: {project_state.workspaceState.crop.model_dump_json() if project_state.workspaceState.crop else 'None (full frame)'}\n"
+            f"- Current Timed Crops: {json.dumps([tc.model_dump() for tc in (project_state.workspaceState.timedCrops or [])[:20]])}\n"
             f"- Active Clips: {json.dumps([c.model_dump() for c in project_state.tracks.clips[:25]])}\n"
             f"- Active Video Audio Edits: {json.dumps([a.model_dump() for a in (project_state.tracks.audioEdits or [])[:20]])}\n"
             f"- Active Zoom Effects: {json.dumps([z.model_dump() for z in project_state.tracks.zooms[:20]])}\n"
@@ -4842,7 +4883,7 @@ def _run_groq_fast_editor(
     raced_cands: List[Dict[str, Any]] = []
     if has_groq:
         groq_client = Groq(api_key=groq_key, timeout=22.0)
-        for m_id in get_tool_models_chain()[:2]:
+        for m_id in get_tool_models_chain()[:4]:
             def _make_groq_ed(model_name: str = m_id):
                 def _run() -> Tuple[str, List[Tuple[str, str, Dict[str, Any]]]]:
                     local_msgs = list(messages)
@@ -4873,6 +4914,7 @@ def _run_groq_fast_editor(
                             if attempt == 0 and ("413" in g_low or "request_too_large" in g_low or "too large" in g_low):
                                 local_msgs = [{"role": "system", "content": compact_system_prompt}, *messages[1:]]
                                 continue
+                            report_model_failure("groq", model_name, g_exc)
                             raise
                     raise RuntimeError("Groq tool call exhausted attempts")
                 return _run
@@ -5237,6 +5279,7 @@ def _deterministic_edit_fallback(
     pauses: List[Dict[str, float]],
     sfx_assets: Optional[List[SfxAsset]] = None,
     sfx_dir: Optional[Path] = None,
+    cv_analysis: Optional[Dict[str, Any]] = None,
 ) -> AiEditResponse:
     """Deterministic command parser fallback when GROQ_API_KEY is not configured."""
     lowered = prompt.lower()
@@ -5590,9 +5633,9 @@ def _deterministic_edit_fallback(
         if any(k in lowered for k in ("reset crop", "uncrop", "full frame", "remove crop", "clear crop")):
             c_rect = {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
             c_label = "Reset crop to full frame"
-        elif any(k in lowered for k in ("top-left", "top left", "webcam", "facecam")):
+        elif any(k in lowered for k in ("top-left", "top left")):
             c_rect = {"x": 0.0, "y": 0.0, "w": 0.4, "h": 0.45, "fit_mode": eff_fit}
-            c_label = "Cropped to top-left webcam region"
+            c_label = "Cropped to top-left region"
         elif any(k in lowered for k in ("top-right", "top right")):
             c_rect = {"x": 0.6, "y": 0.0, "w": 0.4, "h": 0.45, "fit_mode": eff_fit}
             c_label = "Cropped to top-right region"
@@ -5603,16 +5646,34 @@ def _deterministic_edit_fallback(
             c_rect = {"x": 0.6, "y": 0.55, "w": 0.4, "h": 0.45, "fit_mode": eff_fit}
             c_label = "Cropped to bottom-right region"
         else:
-            proj_center = project_subject_crop_to_panel(
-                {"x": 0.25, "y": 0.05, "w": 0.5, "h": 0.9},
-                project_state.sourceVideo.width,
-                project_state.sourceVideo.height,
-                out_w,
-                out_h,
-                padding=0.0,
+            cv_box, cv_ins, cv_fa = _resolve_cv_face_or_inset_box(
+                cv_analysis, query=prompt, prefer_face=True
             )
-            c_rect = {**proj_center, "fit_mode": eff_fit}
-            c_label = "Cropped to center focus region"
+            if cv_box is not None:
+                proj_cv = project_subject_crop_to_panel(
+                    cv_box,
+                    project_state.sourceVideo.width,
+                    project_state.sourceVideo.height,
+                    out_w,
+                    out_h,
+                    padding=0.0,
+                    inscribe_inside_box=cv_ins,
+                    anchor_x=cv_fa.get("x") if isinstance(cv_fa, dict) else None,
+                    anchor_y=cv_fa.get("y") if isinstance(cv_fa, dict) else None,
+                )
+                c_rect = {**proj_cv, "fit_mode": eff_fit}
+                c_label = "Cropped to detected speaker/face region"
+            else:
+                proj_center = project_subject_crop_to_panel(
+                    {"x": 0.25, "y": 0.05, "w": 0.5, "h": 0.9},
+                    project_state.sourceVideo.width,
+                    project_state.sourceVideo.height,
+                    out_w,
+                    out_h,
+                    padding=0.0,
+                )
+                c_rect = {**proj_center, "fit_mode": eff_fit}
+                c_label = "Cropped to center focus region"
         tool_calls.append(
             ToolCallSchema(
                 id=f"tc_{uuid.uuid4().hex[:8]}",
@@ -5649,7 +5710,12 @@ def _deterministic_edit_fallback(
             notes.append(tts_note)
 
     tool_calls, fallback_crop_note = _enforce_crop_and_zoom_intent(
-        prompt, tool_calls, project_state, visual_plan=None, transcript=transcript
+        prompt,
+        tool_calls,
+        project_state,
+        visual_plan=None,
+        transcript=transcript,
+        cv_analysis=cv_analysis,
     )
     if fallback_crop_note and fallback_crop_note not in notes:
         notes.append(fallback_crop_note)
@@ -5725,42 +5791,41 @@ def parse_situational_rules(prompt: str) -> List[SituationalRule]:
                 )
 
     # Action-first conditional pattern: "<edit action> whenever/when/if <condition>"
-    # (e.g. "Focus and crop onto the creator whenever something shocking happens")
-    if not rules:
-        action_verb_pat = re.compile(
-            r"\b(?:crop|focus|zoom|punch|slow|speed|mute|duck|silence|bleep|censor|"
-            r"sfx|sound|draw|arrow|circle|box|highlight|caption|cut\s+to|show)\b",
-            flags=re.IGNORECASE,
-        )
-        suffix_pat = re.compile(
-            rf"^({_seg_no_comma}{{3,140}}?)\s+\b(?:whenever|when|if)\b\s+({_seg}{{3,140}})$",
-            flags=re.IGNORECASE,
-        )
-        for clause in re.split(r"[.;\n]+", prompt):
-            c_clean = clause.strip()
-            if not c_clean:
-                continue
-            sm = suffix_pat.match(c_clean)
-            if sm:
-                act = re.sub(r"\s+", " ", sm.group(1)).strip()
-                cond = re.sub(r"\s+", " ", sm.group(2)).strip()
-                if (
-                    cond
-                    and act
-                    and action_verb_pat.search(act)
-                    and not re.match(r"^(?:if|when|whenever|tell\s+me|describe)\b", act, re.IGNORECASE)
-                ):
-                    key = cond.lower()
-                    if key not in seen_conds:
-                        seen_conds.add(key)
-                        rules.append(
-                            SituationalRule(
-                                condition=cond,
-                                action_description=act,
-                                evidence_source="none",
-                                applied=False,
-                            )
+    # (e.g. "Crop to streamer face if he gets a funny reaction", "Focus and zoom whenever something shocking happens")
+    action_verb_pat = re.compile(
+        r"\b(?:crop|focus|zoom|punch|slow|speed|mute|duck|silence|bleep|censor|"
+        r"sfx|sound|draw|arrow|circle|box|highlight|caption|cut\s+to|show)\b",
+        flags=re.IGNORECASE,
+    )
+    suffix_pat = re.compile(
+        rf"^({_seg}{{3,180}}?)\s+\b(?:whenever|when|if)\b\s+({_seg}{{3,160}})$",
+        flags=re.IGNORECASE,
+    )
+    for clause in re.split(r"[.;\n]+", prompt):
+        c_clean = clause.strip()
+        if not c_clean or re.match(r"^(?:if|when|whenever)\b", c_clean, re.IGNORECASE):
+            continue
+        sm = suffix_pat.match(c_clean)
+        if sm:
+            act = re.sub(r"\s+", " ", sm.group(1)).strip()
+            cond = re.sub(r"\s+", " ", sm.group(2)).strip()
+            if (
+                cond
+                and act
+                and action_verb_pat.search(act)
+                and not re.match(r"^(?:if|when|whenever|tell\s+me|describe)\b", act, re.IGNORECASE)
+            ):
+                key = cond.lower()
+                if key not in seen_conds:
+                    seen_conds.add(key)
+                    rules.append(
+                        SituationalRule(
+                            condition=cond,
+                            action_description=act,
+                            evidence_source="none",
+                            applied=False,
                         )
+                    )
     return rules
 
 
@@ -6027,10 +6092,12 @@ def evaluate_situational_rules(
                     tl_t = _source_time_to_timeline(ws, clips) if clips else ws
                     if tl_t is not None or not clips:
                         st = round(tl_t if tl_t is not None else ws, 2)
+                        tl_end = _source_time_to_timeline(we, clips) if clips else we
+                        en = round(max(st + 0.3, tl_end if tl_end is not None else st + (we - ws)), 2)
                         matched_rule.evidence_source = "transcript"
                         matched_rule.evidence = f"Transcript word '{w.get('word')}'"
                         matched_rule.evidence_start = st
-                        matched_rule.evidence_end = round(st + max(0.3, we - ws), 2)
+                        matched_rule.evidence_end = round(min(total_dur, en), 2)
                         matched_rule.applied = True
                         break
 
@@ -6044,10 +6111,12 @@ def evaluate_situational_rules(
                     tl_s = _source_time_to_timeline(ss, clips) if clips else ss
                     if tl_s is not None or not clips:
                         st = round(tl_s if tl_s is not None else ss, 2)
+                        tl_e = _source_time_to_timeline(se, clips) if clips else se
+                        en = round(max(st + 0.5, tl_e if tl_e is not None else st + (se - ss)), 2)
                         matched_rule.evidence_source = "transcript"
                         matched_rule.evidence = seg_txt.strip()[:120]
                         matched_rule.evidence_start = st
-                        matched_rule.evidence_end = round(min(total_dur, st + max(0.5, se - ss)), 2)
+                        matched_rule.evidence_end = round(min(total_dur, en), 2)
                         matched_rule.applied = True
                         break
 
@@ -6074,7 +6143,11 @@ def evaluate_situational_rules(
 
         # 3. Check timeline-aligned 20Hz audio energy peaks for loud/scream/peak conditions
         audio_trigger_words = ("loud", "scream", "yell", "shout", "peak", "spike", "cheer", "noise", "bang", "gasp", "laugh")
-        if not matched_rule.applied and any(w in cond_low for w in audio_trigger_words):
+        if (
+            not matched_rule.applied
+            and not (pass1_ran and not sit_moments)
+            and any(w in cond_low for w in audio_trigger_words)
+        ):
             aligned_peaks = _extract_aligned_audio_peaks_tl(
                 project_state, clips, total_dur, audio_20hz=audio_20hz, min_time_tl=0.0
             )
@@ -6085,6 +6158,58 @@ def evaluate_situational_rules(
                     matched_rule.evidence = desc[:120]
                     matched_rule.evidence_start = peak_t
                     matched_rule.evidence_end = round(min(total_dur, peak_t + 1.5), 2)
+                    matched_rule.applied = True
+
+        # 4. Pure-CPU CV fallback (MediaPipe blendshape expression deltas & fused candidate_event_peaks)
+        # Only runs when Gemini Pass 1 did NOT already inspect video & return 0 situational moments.
+        if (
+            not matched_rule.applied
+            and not (pass1_ran and not sit_moments)
+            and isinstance(cv_analysis, dict)
+        ):
+            expr_peaks = [
+                p for p in (cv_analysis.get("expression_peaks") or []) if isinstance(p, dict)
+            ]
+            cand_peaks = [
+                p for p in (cv_analysis.get("candidate_event_peaks") or []) if isinstance(p, dict)
+            ]
+            is_expr_trigger = any(
+                w in cond_low
+                for w in (
+                    "funny", "laugh", "smile", "grin", "shock", "surpris", "gasp",
+                    "confused", "hype", "hyped", "react", "reaction", "face",
+                    "expression", "yell", "scream", "crazy", "wild", "wtf",
+                )
+            )
+            if is_expr_trigger and expr_peaks:
+                best_ep = max(
+                    expr_peaks,
+                    key=lambda p: (float(p.get("score", 0.0)), float(p.get("max_delta", 0.0))),
+                )
+                pt = round(float(best_ep.get("timestamp", 0.0)), 2)
+                st = round(max(0.0, pt - 0.8), 2)
+                en = round(min(total_dur, max(st + 1.2, pt + 1.4)), 2)
+                matched_rule.evidence_source = "vision"
+                matched_rule.evidence = (
+                    f"CV expression delta peak ({', '.join(best_ep.get('top_blendshapes') or ['reaction'])}) at {pt:.2f}s"
+                )[:120]
+                matched_rule.evidence_start = st
+                matched_rule.evidence_end = en
+                matched_rule.applied = True
+            elif cand_peaks:
+                strong_cands = [p for p in cand_peaks if float(p.get("score", 0.0)) >= 0.72]
+                if strong_cands:
+                    best_cp = max(strong_cands, key=lambda p: float(p.get("score", 0.0)))
+                    pt = round(float(best_cp.get("timestamp", 0.0)), 2)
+                    st = round(max(0.0, pt - 0.8), 2)
+                    en = round(min(total_dur, max(st + 1.2, pt + 1.4)), 2)
+                    sigs = best_cp.get("signals") or []
+                    matched_rule.evidence_source = (
+                        "audio_peaks" if (sigs == ["audio_peak"] or "audio" in cond_low) else "vision"
+                    )
+                    matched_rule.evidence = f"CV peak ({'+'.join(sigs) or 'signal'}) at {pt:.2f}s"[:120]
+                    matched_rule.evidence_start = st
+                    matched_rule.evidence_end = en
                     matched_rule.applied = True
 
         evaluated.append(matched_rule)
@@ -6139,9 +6264,14 @@ def _extract_panel_crop_target_query(clause: str) -> str:
     """Extracts a dynamic target description from a panel clause without hardcoding object names."""
     no_flags = re.sub(r"\bcrop\s*=\s*(?:on|off|true|false)\b", " ", clause or "", flags=re.IGNORECASE)
     cleaned = re.sub(
-        r"\b(?:put|place|keep|leave|show|make|set|combine|crop|zoom|on\s+the\s+top|on\s+top|"
-        r"on\s+the\s+bottom|on\s+bottom|top\s+panel|bottom\s+panel|top\s+half|bottom\s+half|"
-        r"for\s+the\s+top|for\s+the\s+bottom|the\s+top|the\s+bottom|half|panel|both|too|also|"
+        r"\b(?:put|place|keep|leave|show|make|set|combine|crop|zoom|"
+        r"on\s+the\s+top|on\s+top|on\s+the\s+bottom|on\s+bottom|"
+        r"on\s+the\s+left|on\s+left|on\s+the\s+right|on\s+right|"
+        r"top\s+panel|bottom\s+panel|top\s+half|bottom\s+half|"
+        r"left\s+side|right\s+side|left\s+panel|right\s+panel|left\s+half|right\s+half|"
+        r"for\s+the\s+top|for\s+the\s+bottom|for\s+the\s+left|for\s+the\s+right|"
+        r"the\s+top|the\s+bottom|the\s+left|the\s+right|half|panel|both|too|also|"
+        r"side[\s-]+by[\s-]+side|split[\s-]?screen|"
         r"with|and|into|onto|to|of|the|a|an|in|on|at|"
         r"second\s+video|2nd\s+video|secondary\s+video|other\s+video|main\s+video|original\s+video|"
         r"cropped|uncropped|full)\b",
@@ -6421,11 +6551,20 @@ def parse_split_screen_intent(
             top_ratio = round(r1 / 100.0, 2)
             has_explicit_ratio = True
     else:
-        pct_m = re.search(r"\b(\d{2})\s*%\s*(?:top|bottom|split)\b", low)
+        pct_m = re.search(
+            r"\b(\d{2})\s*%\s*(top|bottom|left|right|split)\b"
+            r"|\b(top|bottom|left|right)(?:\s+(?:half|pane|panel|side))?\s*[:=-]?\s*(\d{2})\s*%",
+            low,
+        )
         if pct_m:
-            r1 = int(pct_m.group(1))
+            if pct_m.group(1):
+                r1 = int(pct_m.group(1))
+                side_lbl = pct_m.group(2).lower()
+            else:
+                side_lbl = pct_m.group(3).lower()
+                r1 = int(pct_m.group(4))
             if 25 <= r1 <= 75:
-                top_ratio = round(r1 / 100.0, 2)
+                top_ratio = round((1.0 - r1 / 100.0) if side_lbl in {"bottom", "right"} else (r1 / 100.0), 2)
                 has_explicit_ratio = True
 
     return {
@@ -6492,17 +6631,117 @@ def _match_cv_inset_metadata(
     return False, None
 
 
+def _resolve_cv_face_or_inset_box(
+    cv_src: Optional[Dict[str, Any]],
+    query: str = "",
+    prefer_face: bool = True,
+) -> Tuple[Optional[Dict[str, float]], bool, Optional[Dict[str, float]]]:
+    """
+    Pure-CPU CV fallback selector: resolves the best face/inset/main-action box
+    from `cv_grounding` (`faces`, `insets`, `motion_saliency`) when VLM spatial boxes
+    are absent or timed out. Returns (box_dict, is_bounded_inset, face_anchor).
+    """
+    if not isinstance(cv_src, dict):
+        return None, False, None
+
+    q_low = (query or "").lower()
+    insets = [i for i in (cv_src.get("insets") or []) if isinstance(i, dict)]
+    faces = [f for f in (cv_src.get("faces") or []) if isinstance(f, dict)]
+
+    wants_main_scene = any(
+        k in q_low
+        for k in (
+            "gameplay", "game", "action", "scene", "main", "screen", "stage",
+            "background", "world", "arena", "field", "court", "desktop", "browser",
+        )
+    ) and not any(
+        k in q_low
+        for k in ("speaker", "face", "facecam", "webcam", "streamer", "creator", "person", "man", "woman", "reaction")
+    )
+
+    if prefer_face and not wants_main_scene:
+        face_insets = [ins for ins in insets if ins.get("has_face")]
+        if face_insets:
+            best_ins = max(face_insets, key=lambda ins: float(ins.get("border_score", 0.5)))
+            return (
+                {
+                    "x": float(best_ins.get("x", 0.0)),
+                    "y": float(best_ins.get("y", 0.0)),
+                    "w": float(best_ins.get("w", 0.25)),
+                    "h": float(best_ins.get("h", 0.25)),
+                },
+                True,
+                dict(best_ins["face_anchor"]) if isinstance(best_ins.get("face_anchor"), dict) else None,
+            )
+        if faces:
+            ranked_f = sorted(
+                faces,
+                key=lambda ft: (
+                    1 if str(ft.get("kind") or "") in {"inset_facecam", "borderless_facecam"} else 0,
+                    float(ft.get("persistence", 0.0)),
+                ),
+                reverse=True,
+            )
+            best_f = ranked_f[0]
+            ub = best_f.get("upper_body_box") or best_f.get("box")
+            is_cam_ins = best_f.get("kind") == "inset_facecam" or best_f.get("inset_index") is not None
+            if is_cam_ins and best_f.get("inset_index") is not None:
+                idx = int(best_f["inset_index"])
+                if 0 <= idx < len(insets):
+                    ins_b = insets[idx]
+                    ub = {
+                        "x": float(ins_b.get("x", 0.0)),
+                        "y": float(ins_b.get("y", 0.0)),
+                        "w": float(ins_b.get("w", 0.25)),
+                        "h": float(ins_b.get("h", 0.25)),
+                    }
+            if isinstance(ub, dict) and all(k in ub for k in ("x", "y", "w", "h")):
+                return (
+                    {k: float(ub[k]) for k in ("x", "y", "w", "h")},
+                    bool(is_cam_ins),
+                    dict(best_f["face_anchor"]) if isinstance(best_f.get("face_anchor"), dict) else None,
+                )
+        if insets:
+            best_ins = max(insets, key=lambda ins: float(ins.get("border_score", 0.5)))
+            return (
+                {
+                    "x": float(best_ins.get("x", 0.0)),
+                    "y": float(best_ins.get("y", 0.0)),
+                    "w": float(best_ins.get("w", 0.25)),
+                    "h": float(best_ins.get("h", 0.25)),
+                },
+                True,
+                dict(best_ins["face_anchor"]) if isinstance(best_ins.get("face_anchor"), dict) else None,
+            )
+
+    sal = cv_src.get("motion_saliency") if isinstance(cv_src.get("motion_saliency"), dict) else None
+    if sal and isinstance(sal.get("best_box"), dict):
+        bb = sal["best_box"]
+        if all(k in bb for k in ("x", "y", "w", "h")):
+            return {k: float(bb[k]) for k in ("x", "y", "w", "h")}, False, None
+    return None, False, None
+
+
 def _resolve_panel_crop_meta(
     visual_plan: Optional[Dict[str, Any]],
     query: str,
     panel_key: str,
     exclude_box: Optional[VideoCropRect] = None,
+    cv_analysis: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[VideoCropRect], bool, Optional[Dict[str, float]]]:
     """
     Dynamically resolves a panel's crop box from Vision AI + CV grounding output,
     returning (crop_rect, is_bounded_inset, face_anchor).
     """
+    cv_src = cv_analysis or (visual_plan.get("cv_grounding") if isinstance(visual_plan, dict) else None)
     if not visual_plan:
+        cv_box, cv_ins, cv_fa = _resolve_cv_face_or_inset_box(
+            cv_src, query=query, prefer_face=(panel_key == "top" or "speaker" in (query or "").lower() or "face" in (query or "").lower() or "cam" in (query or "").lower())
+        )
+        if cv_box is not None:
+            rect = VideoCropRect(x=cv_box["x"], y=cv_box["y"], w=cv_box["w"], h=cv_box["h"], fitMode="cover")
+            if exclude_box is None or compute_crop_iou(rect, exclude_box) <= 0.78:
+                return rect, cv_ins, cv_fa
         return None, False, None
 
     q_tokens = {
@@ -6731,6 +6970,7 @@ def detect_auto_split_screen(
     project_state: ProjectState,
     layout_mode: str = "auto",
     target_aspect_ratio: Optional[str] = None,
+    cv_analysis: Optional[Dict[str, Any]] = None,
 ) -> Optional[SplitScreenLayout]:
     """
     Auto-detects a vertical split-screen layout when both a speaker/webcam subject
@@ -6926,15 +7166,78 @@ def detect_auto_split_screen(
             h=proj_bot["h"],
             fitMode="cover",
         )
-        if is_overlapping_split_crops(top_crop, bottom_crop, max_iou=0.35):
-            return None
-        return SplitScreenLayout(
-            enabled=True,
-            mode="vertical_stack",
-            topRatio=top_ratio_auto,
-            topCrop=top_crop,
-            bottomCrop=bottom_crop,
+        if not is_overlapping_split_crops(top_crop, bottom_crop, max_iou=0.35):
+            top_panel = SplitScreenPanel(
+                sourceId="primary",
+                cropEnabled=True,
+                crop=top_crop,
+                label=speaker_sub.get("label") or "speaker",
+                volume=1.0,
+            )
+            bot_panel = SplitScreenPanel(
+                sourceId="primary",
+                cropEnabled=True,
+                crop=bottom_crop,
+                label=action_sub.get("label") or "main action",
+                volume=1.0,
+            )
+            return SplitScreenLayout(
+                enabled=True,
+                mode="vertical_stack",
+                topRatio=top_ratio_auto,
+                topCrop=top_crop,
+                bottomCrop=bottom_crop,
+                topPanel=top_panel,
+                bottomPanel=bot_panel,
+            )
+
+    # Pure-CPU CV split-screen synthesis when VLM missed dual subjects or failed:
+    # detected persistent corner inset / facecam -> top panel, inset-avoiding scene -> bottom panel.
+    cv_src = cv_analysis or (visual_plan.get("cv_grounding") if isinstance(visual_plan, dict) else None)
+    if isinstance(cv_src, dict):
+        cv_box, cv_ins, cv_fa = _resolve_cv_face_or_inset_box(
+            cv_src, query="speaker facecam", prefer_face=True
         )
+        if cv_box is not None and (cv_ins or (cv_box["w"] * cv_box["h"]) <= 0.25):
+            out_w, out_h = resolve_canvas_dimensions(effective_ratio)
+            src_w = project_state.sourceVideo.width
+            src_h = project_state.sourceVideo.height
+            top_ratio_cv = _derive_inset_split_top_ratio(cv_box, src_w, src_h, out_w, out_h)
+            top_h_cv = max(2, (int(round(out_h * top_ratio_cv)) // 2) * 2)
+            bot_h_cv = max(2, out_h - top_h_cv)
+            ax = cv_fa.get("x") if isinstance(cv_fa, dict) else None
+            ay = cv_fa.get("y") if isinstance(cv_fa, dict) else None
+            proj_top = project_subject_crop_to_panel(
+                cv_box,
+                src_w,
+                src_h,
+                out_w,
+                top_h_cv,
+                padding=0.0,
+                inscribe_inside_box=cv_ins,
+                anchor_x=ax,
+                anchor_y=ay,
+            )
+            proj_bot = compute_inset_avoiding_scene_crop(
+                cv_box,
+                src_w,
+                src_h,
+                out_w,
+                bot_h_cv,
+                motion_saliency=cv_src.get("motion_saliency"),
+            )
+            top_crop = VideoCropRect(x=proj_top["x"], y=proj_top["y"], w=proj_top["w"], h=proj_top["h"], fitMode="cover")
+            bottom_crop = VideoCropRect(x=proj_bot["x"], y=proj_bot["y"], w=proj_bot["w"], h=proj_bot["h"], fitMode="cover")
+            if not is_overlapping_split_crops(top_crop, bottom_crop, max_iou=0.45):
+                return SplitScreenLayout(
+                    enabled=True,
+                    mode="vertical_stack",
+                    topRatio=top_ratio_cv,
+                    topCrop=top_crop,
+                    bottomCrop=bottom_crop,
+                    topPanel=SplitScreenPanel(sourceId="primary", cropEnabled=True, crop=top_crop, label="speaker facecam", volume=1.0),
+                    bottomPanel=SplitScreenPanel(sourceId="primary", cropEnabled=True, crop=bottom_crop, label="main action", volume=1.0),
+                )
     return None
 
 
@@ -6999,6 +7302,17 @@ def enforce_visual_polish_restraint(
         )
         last_draw_end = de
 
+    def _slice_kfs_dict(raw_kfs: Any, win_s: float, win_e: float) -> Optional[List[Dict[str, Any]]]:
+        if not isinstance(raw_kfs, list) or not raw_kfs:
+            return None
+        sliced = [
+            {**kf, "t": round(max(win_s, min(win_e, _to_float(kf.get("t"), win_s))), 3)}
+            for kf in raw_kfs
+            if isinstance(kf, dict)
+            and win_s - 0.05 <= _to_float(kf.get("t"), -1.0) <= win_e + 0.05
+        ]
+        return sliced if len(sliced) >= 2 else None
+
     # 3. Non-overlapping timed crops
     timed_crop_calls = sorted(
         [
@@ -7022,6 +7336,12 @@ def enforce_visual_polish_restraint(
             cs = round(last_crop_end, 2)
         args["start"] = round(cs, 2)
         args["end"] = round(ce, 2)
+        if "keyframes" in args:
+            sliced_kfs = _slice_kfs_dict(args.get("keyframes"), args["start"], args["end"])
+            if sliced_kfs:
+                args["keyframes"] = sliced_kfs
+            else:
+                args.pop("keyframes", None)
         kept_timed_crops[tc.id] = ToolCallSchema(
             id=tc.id, name=tc.name, arguments=args, reason=tc.reason
         )
@@ -7062,6 +7382,12 @@ def enforce_visual_polish_restraint(
                 nc = dict(c)
                 nc["start"] = round(cs, 2)
                 nc["end"] = round(ce, 2)
+                if "keyframes" in nc:
+                    sliced_kfs = _slice_kfs_dict(nc.get("keyframes"), nc["start"], nc["end"])
+                    if sliced_kfs:
+                        nc["keyframes"] = sliced_kfs
+                    else:
+                        nc.pop("keyframes", None)
                 non_overlap.append(nc)
                 prev_end = ce
             args["crops"] = non_overlap
@@ -7202,13 +7528,30 @@ def build_grounded_edit_plan(
             k in pw_low for k in ("arrow", "circle", "draw", "box", "rect")
         ):
             working_calls = [tc for tc in working_calls if tc.name != "add_drawing"]
-        if any(k in cond_acts_low for k in ("crop", "focus", "close-up", "closeup")) and not any(
-            k in pw_low for k in ("crop", "focus", "split")
-        ):
+        if any(k in cond_acts_low for k in ("crop", "focus", "close-up", "closeup")):
+            strip_timed = not any(k in pw_low for k in ("crop", "focus"))
+            strip_untimed = not any(k in pw_low for k in ("crop", "focus", "split"))
             working_calls = [
                 tc
                 for tc in working_calls
-                if tc.name not in {"set_timed_crops", "set_video_crop"}
+                if not (strip_timed and tc.name == "set_timed_crops")
+                and not (
+                    tc.name == "set_video_crop"
+                    and (
+                        (
+                            strip_timed
+                            and (tc.arguments or {}).get("start") is not None
+                            and (tc.arguments or {}).get("end") is not None
+                        )
+                        or (
+                            strip_untimed
+                            and (
+                                (tc.arguments or {}).get("start") is None
+                                or (tc.arguments or {}).get("end") is None
+                            )
+                        )
+                    )
+                )
             ]
 
     # Strip ungrounded conditional mute/duck calls when audio rules did not match
@@ -7322,6 +7665,7 @@ def build_grounded_edit_plan(
                 str(pinfo.get("query") or "primary subject"),
                 target_key,
                 exclude_box=exclude_rect,
+                cv_analysis=cv_analysis,
             )
             if vis_box is not None:
                 out_w_f, out_h_f = resolve_canvas_dimensions(effective_aspect)
@@ -7482,6 +7826,7 @@ def build_grounded_edit_plan(
                     str(pinfo.get("query") or "primary subject"),
                     pkey,
                     exclude_box=exclude_rect,
+                    cv_analysis=cv_analysis,
                 )
                 if vis_box is not None:
                     raw_rect = vis_box
@@ -7526,20 +7871,25 @@ def build_grounded_edit_plan(
         )
         bot_cand = _resolve_raw_panel_candidate("bottom", bot_exclude_raw)
 
-        # Dynamically derive topRatio (0.34..0.52) to match bounded inset aspect ratio when user gave no explicit ratio
-        if (
-            not has_explicit_ratio
-            and split_mode == "vertical_stack"
-            and top_cand["is_inset"]
-            and top_cand["raw_rect"] is not None
-        ):
-            split_top_ratio = _derive_inset_split_top_ratio(
-                top_cand["raw_rect"],
-                top_cand["src_w"],
-                top_cand["src_h"],
-                out_w,
-                out_h,
-            )
+        # Dynamically derive topRatio (0.34..0.52 for top inset, 0.48..0.66 for bottom inset)
+        if not has_explicit_ratio and split_mode == "vertical_stack":
+            if top_cand["is_inset"] and top_cand["raw_rect"] is not None:
+                split_top_ratio = _derive_inset_split_top_ratio(
+                    top_cand["raw_rect"],
+                    top_cand["src_w"],
+                    top_cand["src_h"],
+                    out_w,
+                    out_h,
+                )
+            elif bot_cand["is_inset"] and bot_cand["raw_rect"] is not None:
+                bot_ratio = _derive_inset_split_top_ratio(
+                    bot_cand["raw_rect"],
+                    bot_cand["src_w"],
+                    bot_cand["src_h"],
+                    out_w,
+                    out_h,
+                )
+                split_top_ratio = round(max(0.48, min(0.66, 1.0 - bot_ratio)), 3)
 
         def _panel_dims(pkey: str) -> Tuple[int, int]:
             if split_mode == "horizontal":
@@ -7619,11 +7969,31 @@ def build_grounded_edit_plan(
                         fitMode=raw_rect.fitMode,
                     )
                 else:
-                    # Vision & LLM produced no bounding box; avoid arbitrary left-edge slicing
-                    crop_rect = (
-                        VideoCropRect(x=0.0, y=0.0, w=1.0, h=0.5, fitMode="contain")
-                        if pkey == "top"
-                        else VideoCropRect(x=0.0, y=0.5, w=1.0, h=0.5, fitMode="contain")
+                    # Aspect-matched cover projection fallback (never half-frame contain black bars)
+                    if other_cand["raw_rect"] is not None and src_id == other_cand["src_id"]:
+                        proj_fb = compute_inset_avoiding_scene_crop(
+                            other_cand["raw_rect"],
+                            src_w,
+                            src_h,
+                            pw,
+                            ph,
+                            motion_saliency=motion_sal,
+                        )
+                    else:
+                        proj_fb = project_subject_crop_to_panel(
+                            {"x": 0.15, "y": 0.1, "w": 0.7, "h": 0.8},
+                            src_w,
+                            src_h,
+                            pw,
+                            ph,
+                            padding=0.0,
+                        )
+                    crop_rect = VideoCropRect(
+                        x=proj_fb["x"],
+                        y=proj_fb["y"],
+                        w=proj_fb["w"],
+                        h=proj_fb["h"],
+                        fitMode="cover",
                     )
             else:
                 crop_rect = VideoCropRect(x=0.0, y=0.0, w=1.0, h=1.0, fitMode="contain")
@@ -7686,6 +8056,7 @@ def build_grounded_edit_plan(
             project_state,
             layout_mode=layout_mode,  # type: ignore[arg-type]
             target_aspect_ratio=effective_aspect,
+            cv_analysis=cv_analysis,
         )
         rejected_split = False
         validated_calls: List[ToolCallSchema] = []
@@ -7801,7 +8172,10 @@ def build_grounded_edit_plan(
             if is_reset_box:
                 continue
             c_args["fit_mode"] = "cover"
-            if cw >= 0.45 and ch >= 0.45:
+            has_kfs = isinstance(c_args.get("keyframes"), list) and len(c_args["keyframes"]) >= 2
+            if cw >= 0.45 and ch >= 0.45 and not has_kfs:
+                cand_rect = VideoCropRect(x=cx, y=cy, w=cw, h=ch, fitMode="cover")
+                is_ins, ins_fa = _match_cv_inset_metadata(cand_rect, visual_plan)
                 proj_sc = project_subject_crop_to_panel(
                     {"x": cx, "y": cy, "w": cw, "h": ch},
                     project_state.sourceVideo.width,
@@ -7809,6 +8183,9 @@ def build_grounded_edit_plan(
                     out_w_sc,
                     out_h_sc,
                     padding=0.0,
+                    inscribe_inside_box=is_ins,
+                    anchor_x=ins_fa.get("x") if isinstance(ins_fa, dict) else None,
+                    anchor_y=ins_fa.get("y") if isinstance(ins_fa, dict) else None,
                 )
                 c_args.update(proj_sc)
             tc.arguments = c_args
@@ -7817,6 +8194,199 @@ def build_grounded_edit_plan(
     working_calls = enforce_speed_edit_safety(
         working_calls, project_state, prompt=prompt, evaluated_rules=evaluated_rules
     )
+
+    # Post-edit coordinate projection: project any raw-source drawing/zoom coordinates onto
+    # the FINAL post-edit framing (after any change_video_format / set_video_crop / set_split_screen
+    # emitted in this same turn), and re-project existing drawings if framing changed.
+    post_crop: Optional[VideoCropRect] = project_state.workspaceState.crop
+    post_split: Optional[SplitScreenLayout] = split_layout or project_state.workspaceState.splitScreen
+    framing_changed_this_turn = False
+    timed_crop_rects: List[VideoCropRect] = []
+    for tc in working_calls:
+        a = tc.arguments or {}
+        if tc.name == "change_video_format" and a.get("aspect_ratio") in {"16:9", "9:16", "1:1"}:
+            if a["aspect_ratio"] != project_state.workspaceState.targetAspectRatio:
+                framing_changed_this_turn = True
+        elif tc.name == "set_split_screen":
+            framing_changed_this_turn = True
+            if not a.get("enabled", True):
+                post_split = None
+        elif tc.name == "update_split_panel":
+            framing_changed_this_turn = True
+        elif tc.name == "set_video_crop":
+            cx, cy = _to_float(a.get("x"), 0.0), _to_float(a.get("y"), 0.0)
+            cw, ch = _to_float(a.get("w"), 1.0), _to_float(a.get("h"), 1.0)
+            fm = "contain" if str(a.get("fit_mode") or a.get("fitMode") or "cover").lower() == "contain" else "cover"
+            is_reset = cx <= 0.005 and cy <= 0.005 and cw >= 0.99 and ch >= 0.99
+            if a.get("start") is None or a.get("end") is None:
+                framing_changed_this_turn = True
+                post_crop = None if is_reset else VideoCropRect(x=cx, y=cy, w=cw, h=ch, fitMode=fm)
+            else:
+                timed_crop_rects.append(
+                    VideoCropRect(
+                        x=cx,
+                        y=cy,
+                        w=cw,
+                        h=ch,
+                        start=float(a["start"]),
+                        end=float(a["end"]),
+                        fitMode=fm,
+                    )
+                )
+        elif tc.name == "set_timed_crops" and isinstance(a.get("crops"), list):
+            for cr in a["crops"]:
+                if isinstance(cr, dict):
+                    timed_crop_rects.append(
+                        VideoCropRect(
+                            x=_to_float(cr.get("x"), 0.0),
+                            y=_to_float(cr.get("y"), 0.0),
+                            w=_to_float(cr.get("w"), 1.0),
+                            h=_to_float(cr.get("h"), 1.0),
+                            start=_to_float(cr.get("start"), 0.0) if cr.get("start") is not None else None,
+                            end=_to_float(cr.get("end"), 0.0) if cr.get("end") is not None else None,
+                            fitMode="contain" if str(cr.get("fit_mode") or cr.get("fitMode") or "cover").lower() == "contain" else "cover",
+                        )
+                    )
+
+    active_post_split = post_split if (post_split is not None and post_split.enabled) else None
+    src_w_pe = project_state.sourceVideo.width
+    src_h_pe = project_state.sourceVideo.height
+
+    def _active_crop_at_time(t_mid: float) -> Optional[VideoCropRect]:
+        for tcr in timed_crop_rects:
+            if tcr.start is not None and tcr.end is not None and tcr.start <= t_mid <= tcr.end:
+                return VideoCropRect(x=tcr.x, y=tcr.y, w=tcr.w, h=tcr.h, fitMode=tcr.fitMode)
+        if post_crop is not None and (post_crop.start is None or (float(post_crop.start or 0.0) <= t_mid <= float(post_crop.end or 0.0))):
+            return interpolate_crop_at_time(post_crop, t_mid)
+        return None
+
+    def _prefer_bottom_for_raw(pts: List[DrawingPoint]) -> bool:
+        if active_post_split is None or not pts:
+            return False
+        _, _, top_c = get_split_panel_spec(active_post_split, "top")
+        _, _, bot_c = get_split_panel_spec(active_post_split, "bottom")
+        ax = sum(p.x for p in pts) / len(pts)
+        ay = sum(p.y for p in pts) / len(pts)
+        in_bot = bot_c["x"] <= ax <= bot_c["x"] + bot_c["w"] and bot_c["y"] <= ay <= bot_c["y"] + bot_c["h"]
+        in_top = top_c["x"] <= ax <= top_c["x"] + top_c["w"] and top_c["y"] <= ay <= top_c["y"] + top_c["h"]
+        return bool(in_bot and not in_top)
+
+    for tc in working_calls:
+        if tc.name == "add_drawing" and isinstance(tc.arguments, dict):
+            a = dict(tc.arguments)
+            d_mid = (_to_float(a.get("start"), 0.0) + _to_float(a.get("end"), 1.5)) * 0.5
+            crop_for_d = _active_crop_at_time(d_mid)
+            raw_pts_arg = a.pop("_raw_points", None)
+            raw_kfs_arg = a.pop("_raw_keyframes", None)
+            if isinstance(raw_pts_arg, list) and raw_pts_arg:
+                raw_dp = [
+                    DrawingPoint(x=_to_float(p.get("x"), 0.5), y=_to_float(p.get("y"), 0.5))
+                    for p in raw_pts_arg
+                    if isinstance(p, dict)
+                ]
+                if raw_dp:
+                    proj_dp = project_source_points_to_canvas(
+                        raw_dp,
+                        target_aspect=effective_aspect,
+                        source_width=src_w_pe,
+                        source_height=src_h_pe,
+                        crop=crop_for_d,
+                        split_screen=active_post_split,
+                        prefer_bottom_pane=_prefer_bottom_for_raw(raw_dp),
+                    )
+                    a["points"] = [{"x": p.x, "y": p.y} for p in proj_dp]
+                if isinstance(raw_kfs_arg, list) and len(raw_kfs_arg) >= 2:
+                    proj_kfs: List[Dict[str, Any]] = []
+                    for kf in raw_kfs_arg:
+                        if not isinstance(kf, dict) or not isinstance(kf.get("points"), list):
+                            continue
+                        kt = round(_to_float(kf.get("t"), d_mid), 3)
+                        k_crop = _active_crop_at_time(kt)
+                        k_raw_dp = [
+                            DrawingPoint(x=_to_float(p.get("x"), 0.5), y=_to_float(p.get("y"), 0.5))
+                            for p in kf["points"]
+                            if isinstance(p, dict)
+                        ]
+                        if k_raw_dp:
+                            k_proj = project_source_points_to_canvas(
+                                k_raw_dp,
+                                target_aspect=effective_aspect,
+                                source_width=src_w_pe,
+                                source_height=src_h_pe,
+                                crop=k_crop,
+                                split_screen=active_post_split,
+                                prefer_bottom_pane=_prefer_bottom_for_raw(k_raw_dp),
+                            )
+                            proj_kfs.append({"t": kt, "points": [{"x": p.x, "y": p.y} for p in k_proj]})
+                    if len(proj_kfs) >= 2:
+                        a["keyframes"] = proj_kfs
+            elif framing_changed_this_turn and isinstance(a.get("points"), list):
+                cur_dp = [
+                    DrawingPoint(x=_to_float(p.get("x"), 0.5), y=_to_float(p.get("y"), 0.5))
+                    for p in a["points"]
+                    if isinstance(p, dict)
+                ]
+                if cur_dp:
+                    reproj = transform_drawing_points(
+                        cur_dp,
+                        prev_aspect=project_state.workspaceState.targetAspectRatio,
+                        next_aspect=effective_aspect,
+                        source_width=src_w_pe,
+                        source_height=src_h_pe,
+                        prev_crop=project_state.workspaceState.crop,
+                        next_crop=crop_for_d,
+                        prev_split=project_state.workspaceState.splitScreen,
+                        next_split=active_post_split,
+                    )
+                    a["points"] = [{"x": p.x, "y": p.y} for p in reproj]
+                if isinstance(a.get("keyframes"), list) and len(a["keyframes"]) >= 2:
+                    reproj_kfs: List[Dict[str, Any]] = []
+                    for kf in a["keyframes"]:
+                        if not isinstance(kf, dict) or not isinstance(kf.get("points"), list):
+                            continue
+                        kt = round(_to_float(kf.get("t"), d_mid), 3)
+                        k_dp = [
+                            DrawingPoint(x=_to_float(p.get("x"), 0.5), y=_to_float(p.get("y"), 0.5))
+                            for p in kf["points"]
+                            if isinstance(p, dict)
+                        ]
+                        if k_dp:
+                            krp = transform_drawing_points(
+                                k_dp,
+                                prev_aspect=project_state.workspaceState.targetAspectRatio,
+                                next_aspect=effective_aspect,
+                                source_width=src_w_pe,
+                                source_height=src_h_pe,
+                                prev_crop=project_state.workspaceState.crop,
+                                next_crop=_active_crop_at_time(kt),
+                                prev_split=project_state.workspaceState.splitScreen,
+                                next_split=active_post_split,
+                            )
+                            reproj_kfs.append({"t": kt, "points": [{"x": p.x, "y": p.y} for p in krp]})
+                    if len(reproj_kfs) >= 2:
+                        a["keyframes"] = reproj_kfs
+            tc.arguments = a
+        elif tc.name == "add_zoom_effect" and isinstance(tc.arguments, dict):
+            a = dict(tc.arguments)
+            z_mid = (_to_float(a.get("start"), 0.0) + _to_float(a.get("end"), 1.5)) * 0.5
+            raw_fx = a.pop("_raw_focus_x", None)
+            raw_fy = a.pop("_raw_focus_y", None)
+            if raw_fx is not None and raw_fy is not None:
+                z_dp = [DrawingPoint(x=_to_float(raw_fx, 0.5), y=_to_float(raw_fy, 0.5))]
+                z_proj = project_source_points_to_canvas(
+                    z_dp,
+                    target_aspect=effective_aspect,
+                    source_width=src_w_pe,
+                    source_height=src_h_pe,
+                    crop=_active_crop_at_time(z_mid),
+                    split_screen=active_post_split,
+                    prefer_bottom_pane=_prefer_bottom_for_raw(z_dp),
+                )
+                if z_proj:
+                    a["focus_x"] = z_proj[0].x
+                    a["focus_y"] = z_proj[0].y
+            tc.arguments = a
+
     restrained_calls = enforce_visual_polish_restraint(working_calls, project_state)
 
     # Extract global settings from resolved tool calls + project state
@@ -7884,6 +8454,7 @@ def build_grounded_edit_plan(
                     start=float(args["start"]),
                     end=float(args["end"]),
                     fitMode="cover" if args.get("fit_mode") == "cover" else "contain",
+                    keyframes=list(args.get("keyframes") or []),
                 )
             )
         elif tc.name == "set_timed_crops" and isinstance(args.get("crops"), list):
@@ -7898,6 +8469,7 @@ def build_grounded_edit_plan(
                             start=float(c["start"]) if c.get("start") is not None else None,
                             end=float(c["end"]) if c.get("end") is not None else None,
                             fitMode="cover" if c.get("fit_mode") == "cover" else "contain",
+                            keyframes=list(c.get("keyframes") or []),
                         )
                     )
 
@@ -8028,8 +8600,13 @@ def process_ai_edit(
         if (
             raw_route == "viral_discovery"
             and has_active_clips_now
-            and (director_brief.get("situational_triggers") or director_brief.get("split_panels"))
             and not explicit_vod_disc
+            and (
+                director_brief.get("situational_triggers")
+                or director_brief.get("split_panels")
+                or bool(parse_situational_rules(prompt))
+                or _is_situational_visual_prompt(prompt, director_brief)
+            )
         ):
             intent = "timeline_edit"
         else:
@@ -8040,6 +8617,8 @@ def process_ai_edit(
     print(f"[AI Edit] intent={intent} ({router_used}) deep_think={deep_think}", flush=True)
 
     visual_plan_ref: Optional[Dict[str, Any]] = None
+    cv_analysis_ref: Optional[Dict[str, Any]] = None
+    ws_dir = transcripts_dir.parent
 
     def _with_router_tag(res: AiEditResponse) -> AiEditResponse:
         from services.qa_verifier import run_pre_delivery_self_check
@@ -8055,10 +8634,10 @@ def process_ai_edit(
             transcript=transcript,
             visual_plan=visual_plan_ref,
             director_brief=director_brief,
+            cv_analysis=cv_analysis_ref,
         )
         if not parse_tts_intent(prompt)["enabled"]:
             res.generated_assets = []
-        ws_dir = transcripts_dir.parent
         checked_calls, checked_plan, qa_report = run_pre_delivery_self_check(
             prompt=prompt,
             project_state=project_state,
@@ -8072,6 +8651,36 @@ def process_ai_edit(
         res.tool_calls = checked_calls
         res.edit_plan = checked_plan
         res.qa_report = qa_report.model_dump()
+        if not checked_calls:
+            skipped_rules = [
+                r for r in (checked_plan.situational_rules or []) if not r.applied
+            ]
+            msg_low = (res.message or "").lower()
+            has_false_claim = any(
+                tok in msg_low
+                for tok in (
+                    "cropped to",
+                    "applied ",
+                    "configured 2-panel",
+                    "split-screen",
+                    "split screen",
+                    "zoomed",
+                )
+            )
+            if has_false_claim or skipped_rules:
+                prefix_m = re.match(r"^(\[[^\]]+\]\s*)", res.message or "")
+                prefix = prefix_m.group(1) if prefix_m else ""
+                if skipped_rules:
+                    cond_str = ", ".join(f"'{r.condition}'" for r in skipped_rules[:3])
+                    res.message = (
+                        f"{prefix}Skipped conditional edit(s) because trigger(s) {cond_str} "
+                        f"did not occur in this clip. No visual edits applied."
+                    )
+                elif has_false_claim:
+                    res.message = (
+                        f"{prefix}No matching moments or edits were confirmed for this request; "
+                        f"no changes were applied."
+                    )
         return res
 
     split_intent_for_vision = parse_split_screen_intent(
@@ -8156,9 +8765,38 @@ def process_ai_edit(
             if planned is not None:
                 visual_plan, planner_model = planned
                 visual_plan_ref = visual_plan
+                if isinstance(visual_plan.get("cv_grounding"), dict):
+                    cv_analysis_ref = visual_plan["cv_grounding"]
         except Exception:
             visual_plan = None
             planner_model = None
+
+    # Always ensure pure-CPU CV analysis (insets, zoomed corner webcam faces, blendshape peaks)
+    # is available independently even if VLM failed/timed out or if run_vision was skipped for a simple crop.
+    if cv_analysis_ref is None and project_state.tracks.clips:
+        low_p = (prompt or "").lower()
+        needs_cv = (
+            run_vision
+            or any(
+                k in low_p
+                for k in ("crop", "split", "webcam", "facecam", "face", "speaker", "streamer", "creator")
+            )
+            or bool(parse_situational_rules(prompt))
+        )
+        if needs_cv:
+            try:
+                is_sit = _is_situational_visual_prompt(prompt, director_brief=director_brief) or bool(
+                    parse_situational_rules(prompt)
+                )
+                cv_analysis_ref = analyze_project_clip(
+                    project_state,
+                    ws_dir / "downloads",
+                    num_frames=16,
+                    include_audio=is_sit,
+                    include_situational=is_sit,
+                )
+            except Exception:
+                cv_analysis_ref = None
 
     if (
         not deep_think
@@ -8275,7 +8913,13 @@ def process_ai_edit(
                     )
                 )
         fallback = _deterministic_edit_fallback(
-            prompt, project_state, transcript, pauses, sfx_assets=sfx_assets, sfx_dir=sfx_dir
+            prompt,
+            project_state,
+            transcript,
+            pauses,
+            sfx_assets=sfx_assets,
+            sfx_dir=sfx_dir,
+            cv_analysis=cv_analysis_ref,
         )
         fallback.message = f"[Groq fallback: {exc}] {fallback.message}"
         return _with_router_tag(fallback)

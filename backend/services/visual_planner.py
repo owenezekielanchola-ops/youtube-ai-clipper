@@ -12,17 +12,21 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import av
+import numpy as np
 from google import genai
 from google.genai import types
 
 from schemas import DrawingPoint, ProjectState, SfxAsset, ToolCallSchema, VideoCropRect
 from services.ai_racer import race_ai_candidates
 from services.canvas_geometry import (
+    canvas_points_to_source,
+    is_dual_source_split,
     is_overlapping_split_crops,
     is_overlapping_split_layout,
     normalize_vision_box,
     project_source_points_to_canvas,
     project_subject_crop_to_panel,
+    resolve_active_framing_at_time,
     resolve_canvas_dimensions,
 )
 from services.cv_grounding import (
@@ -30,10 +34,13 @@ from services.cv_grounding import (
     analyze_project_clip,
     decode_timeline_frame_pyav,
     encode_rgb_to_jpeg,
+    render_composed_canvas_frame,
     render_som_annotated_frame,
     sample_timeline_frames_pyav,
     snap_box_to_local_features,
     total_timeline_duration,
+    track_drawing_points_window,
+    track_subject_crop_window,
 )
 from services.model_registry import (
     get_gemini_models_chain,
@@ -803,11 +810,29 @@ def _sanitize_visual_plan(
             ]
             if len(norm_pts) < 2:
                 norm_pts = [{"x": 0.24, "y": 0.26}, {"x": 0.5, "y": 0.48}]
+            norm_kfs: List[Dict[str, Any]] = []
+            if isinstance(params.get("keyframes"), list):
+                for kf in params["keyframes"]:
+                    if not isinstance(kf, dict) or not isinstance(kf.get("points"), list):
+                        continue
+                    k_pts = [
+                        {
+                            "x": _clamp(pt.get("x"), 0.0, 1.0, 0.5),
+                            "y": _clamp(pt.get("y"), 0.0, 1.0, 0.5),
+                        }
+                        for pt in kf["points"]
+                        if isinstance(pt, dict)
+                    ]
+                    if len(k_pts) >= 2:
+                        norm_kfs.append(
+                            {"t": round(_clamp(kf.get("t"), ds, de, ds), 3), "points": k_pts}
+                        )
             params = {
                 "start": ds,
                 "end": de,
                 "tool": d_tool,
                 "points": norm_pts,
+                **({"keyframes": norm_kfs} if len(norm_kfs) >= 2 else {}),
                 "color": str(params.get("color") or "#EF4444"),
                 "stroke_width": int(_clamp(params.get("stroke_width"), 2, 24, 6)),
                 "opacity": _clamp(params.get("opacity"), 0.1, 1.0, 1.0),
@@ -881,6 +906,7 @@ def _sanitize_visual_plan(
                 ch = _clamp(params.get("h"), 0.05, 1.0 - cy, 1.0 - cy)
             raw_start = params.get("start")
             raw_end = params.get("end")
+            raw_kfs = params.get("keyframes")
             fit_mode = "cover" if str(params.get("fit_mode") or params.get("fitMode") or "").lower() == "cover" else "contain"
             params = {"x": cx, "y": cy, "w": cw, "h": ch, "fit_mode": fit_mode}
             if vc_is_inset:
@@ -892,6 +918,20 @@ def _sanitize_visual_plan(
                 ce = min(max_t, max(cs + 0.3, _clamp(raw_end, 0.0, max_t, min(max_t, cs + 3.5))))
                 params["start"] = cs
                 params["end"] = ce
+            if isinstance(raw_kfs, list) and len(raw_kfs) >= 2:
+                cleaned_kfs = []
+                for kf in raw_kfs:
+                    if not isinstance(kf, dict):
+                        continue
+                    kx = _clamp(kf.get("x"), 0.0, 0.95, cx)
+                    ky = _clamp(kf.get("y"), 0.0, 0.95, cy)
+                    kw = _clamp(kf.get("w"), 0.05, 1.0 - kx, cw)
+                    kh = _clamp(kf.get("h"), 0.05, 1.0 - ky, ch)
+                    kt = _clamp(kf.get("t"), 0.0, max_t, 0.0)
+                    cleaned_kfs.append({"t": kt, "x": kx, "y": ky, "w": kw, "h": kh})
+                if len(cleaned_kfs) >= 2:
+                    cleaned_kfs.sort(key=lambda item: item["t"])
+                    params["keyframes"] = cleaned_kfs
         elif action == "set_split_screen":
             def _norm_pane_crop(raw_c: Any, def_y: float) -> Dict[str, Any]:
                 if isinstance(raw_c, (list, tuple)) and len(raw_c) == 4:
@@ -1021,7 +1061,23 @@ def _sanitize_visual_plan(
                 cs = _clamp(rc.get("start"), 0.0, max(0.0, max_t - 0.3), 0.0)
                 ce = min(max_t, max(cs + 0.3, _clamp(rc.get("end"), 0.0, max_t, min(max_t, cs + 2.5))))
                 fm = "cover" if str(rc.get("fit_mode") or rc.get("fitMode") or "").lower() == "cover" else "contain"
-                norm_crops.append({"x": cx, "y": cy, "w": cw, "h": ch, "start": cs, "end": ce, "fit_mode": fm})
+                crop_entry: Dict[str, Any] = {"x": cx, "y": cy, "w": cw, "h": ch, "start": cs, "end": ce, "fit_mode": fm}
+                raw_kfs = rc.get("keyframes")
+                if isinstance(raw_kfs, list) and len(raw_kfs) >= 2:
+                    cleaned_kfs = []
+                    for kf in raw_kfs:
+                        if not isinstance(kf, dict):
+                            continue
+                        kx = _clamp(kf.get("x"), 0.0, 0.95, cx)
+                        ky = _clamp(kf.get("y"), 0.0, 0.95, cy)
+                        kw = _clamp(kf.get("w"), 0.05, 1.0 - kx, cw)
+                        kh = _clamp(kf.get("h"), 0.05, 1.0 - ky, ch)
+                        kt = _clamp(kf.get("t"), cs, ce, cs)
+                        cleaned_kfs.append({"t": kt, "x": kx, "y": ky, "w": kw, "h": kh})
+                    if len(cleaned_kfs) >= 2:
+                        cleaned_kfs.sort(key=lambda item: item["t"])
+                        crop_entry["keyframes"] = cleaned_kfs
+                norm_crops.append(crop_entry)
             params = {"crops": norm_crops}
 
         plan["planned_steps"].append(
@@ -1039,15 +1095,113 @@ def _sanitize_visual_plan(
     return plan
 
 
+def _attach_drawing_keyframes_if_moving(
+    plan: Dict[str, Any],
+    source_mp4: Path,
+    project_state: ProjectState,
+    cv_analysis: Optional[Dict[str, Any]] = None,
+    is_raw_source: bool = True,
+) -> None:
+    """
+    Runs pure-CPU CSRT/LK tracking on `add_drawing` steps whose target subject
+    moves (>2.5% displacement) so arrows/circles follow moving objects on both
+    raw-source plans and live composed canvas follow-up edits.
+    """
+    if not isinstance(plan, dict) or not source_mp4.is_file() or not project_state.tracks.clips:
+        return
+    shot_cuts = list((cv_analysis or {}).get("shot_cuts") or [])
+    ws = project_state.workspaceState
+    src = project_state.sourceVideo
+
+    for step in plan.get("planned_steps") or []:
+        if not isinstance(step, dict) or step.get("action") != "add_drawing":
+            continue
+        params = step.get("params")
+        if not isinstance(params, dict):
+            continue
+        if isinstance(params.get("keyframes"), list) and len(params["keyframes"]) >= 2:
+            continue
+        pts = params.get("points")
+        if not isinstance(pts, list) or len(pts) < 2:
+            continue
+        ds = float(params.get("start", 0.0))
+        de = float(params.get("end", ds + 2.0))
+        if de - ds < 0.35:
+            continue
+        step_crop, step_split = resolve_active_framing_at_time(ws, (ds + de) * 0.5)
+        reason_low = f"{step.get('reason') or ''} {params.get('target_description') or ''}".lower()
+        is_face_t = any(k in reason_low for k in ("face", "head", "speaker", "streamer", "creator", "person"))
+        try:
+            track_pts = pts
+            pref_bottom = False
+            if not is_raw_source:
+                dp_canvas = [
+                    DrawingPoint(x=_clamp(p.get("x"), 0.0, 1.0, 0.5), y=_clamp(p.get("y"), 0.0, 1.0, 0.5))
+                    for p in pts
+                    if isinstance(p, dict)
+                ]
+                dp_src, pref_bottom = canvas_points_to_source(
+                    dp_canvas,
+                    target_aspect=ws.targetAspectRatio,
+                    source_width=src.width,
+                    source_height=src.height,
+                    crop=step_crop,
+                    split_screen=step_split,
+                )
+                track_pts = [{"x": p.x, "y": p.y} for p in dp_src]
+
+            kfs = track_drawing_points_window(
+                video_path=source_mp4,
+                clip_mapping=project_state.tracks.clips,
+                anchor_time=(ds + de) * 0.5,
+                points=track_pts,
+                start_t=ds,
+                end_t=de,
+                shot_cuts=shot_cuts,
+                is_face_target=is_face_t,
+            )
+            if len(kfs) >= 2:
+                if is_raw_source:
+                    params["keyframes"] = kfs
+                else:
+                    proj_kfs: List[Dict[str, Any]] = []
+                    for kf in kfs:
+                        k_dp = [
+                            DrawingPoint(x=float(p["x"]), y=float(p["y"]))
+                            for p in (kf.get("points") or [])
+                            if isinstance(p, dict)
+                        ]
+                        kf_crop, kf_split = resolve_active_framing_at_time(ws, float(kf["t"]))
+                        k_canvas = project_source_points_to_canvas(
+                            k_dp,
+                            target_aspect=ws.targetAspectRatio,
+                            source_width=src.width,
+                            source_height=src.height,
+                            crop=kf_crop,
+                            split_screen=kf_split,
+                            prefer_bottom_pane=pref_bottom,
+                        )
+                        if k_canvas:
+                            proj_kfs.append(
+                                {"t": kf["t"], "points": [{"x": p.x, "y": p.y} for p in k_canvas]}
+                            )
+                    if len(proj_kfs) >= 2:
+                        params["keyframes"] = proj_kfs
+        except Exception:
+            continue
+
+
 def project_visual_plan_to_canvas(
     plan: Dict[str, Any],
     project_state: ProjectState,
     is_raw_source: bool = True,
 ) -> Dict[str, Any]:
     """
-    Projects raw-source frame coordinates (add_drawing points and add_zoom_effect focus)
+    Projects raw-source frame coordinates (add_drawing points/keyframes and add_zoom_effect focus)
     into final-canvas 0.0-1.0 coordinates via canvas_geometry.py, accounting for
-    targetAspectRatio, active crop, and active split-screen layout.
+    targetAspectRatio, active crop, timedCrops, and active split-screen layout.
+    Stashes `_raw_*` coordinates so build_grounded_edit_plan can cleanly re-project
+    onto post-edit framing when layout/crop/split changes in the same turn.
     """
     if not is_raw_source or not isinstance(plan, dict):
         return plan
@@ -1055,8 +1209,6 @@ def project_visual_plan_to_canvas(
     out = copy.deepcopy(plan)
     ws = project_state.workspaceState
     src = project_state.sourceVideo
-    split = ws.splitScreen if (ws.splitScreen is not None and ws.splitScreen.enabled) else None
-    static_crop = ws.crop if (ws.crop is not None and ws.crop.start is None and ws.crop.end is None) else None
 
     def _point_in_crop(px: float, py: float, crop_rect: Optional[VideoCropRect]) -> bool:
         if crop_rect is None:
@@ -1073,6 +1225,10 @@ def project_visual_plan_to_canvas(
         params = step.get("params")
         if not isinstance(params, dict):
             continue
+        s_t = _clamp(params.get("start"), 0.0, 99999.0, 0.0)
+        e_t = _clamp(params.get("end"), s_t, 99999.0, s_t)
+        step_t = (s_t + e_t) * 0.5
+        step_crop, step_split = resolve_active_framing_at_time(ws, step_t)
         if action == "add_drawing" and isinstance(params.get("points"), list):
             raw_pts = [
                 DrawingPoint(
@@ -1083,38 +1239,82 @@ def project_visual_plan_to_canvas(
                 if isinstance(pt, dict)
             ]
             if raw_pts:
+                params["_raw_points"] = [{"x": p.x, "y": p.y} for p in raw_pts]
                 avg_x = sum(p.x for p in raw_pts) / len(raw_pts)
                 avg_y = sum(p.y for p in raw_pts) / len(raw_pts)
                 prefer_bottom = bool(
-                    split is not None
-                    and _point_in_crop(avg_x, avg_y, split.bottomCrop)
-                    and not _point_in_crop(avg_x, avg_y, split.topCrop)
+                    step_split is not None
+                    and _point_in_crop(avg_x, avg_y, step_split.bottomCrop)
+                    and not _point_in_crop(avg_x, avg_y, step_split.topCrop)
                 )
                 projected = project_source_points_to_canvas(
                     raw_pts,
                     target_aspect=ws.targetAspectRatio,
                     source_width=src.width,
                     source_height=src.height,
-                    crop=static_crop,
-                    split_screen=split,
+                    crop=step_crop,
+                    split_screen=step_split,
                     prefer_bottom_pane=prefer_bottom,
                 )
                 params["points"] = [{"x": p.x, "y": p.y} for p in projected]
+            if isinstance(params.get("keyframes"), list) and len(params["keyframes"]) >= 2:
+                params["_raw_keyframes"] = copy.deepcopy(params["keyframes"])
+                proj_kfs: List[Dict[str, Any]] = []
+                for kf in params["keyframes"]:
+                    if not isinstance(kf, dict) or not isinstance(kf.get("points"), list):
+                        continue
+                    k_raw = [
+                        DrawingPoint(
+                            x=_clamp(pt.get("x"), 0.0, 1.0, 0.5),
+                            y=_clamp(pt.get("y"), 0.0, 1.0, 0.5),
+                        )
+                        for pt in kf["points"]
+                        if isinstance(pt, dict)
+                    ]
+                    if k_raw:
+                        kf_t = _clamp(kf.get("t"), 0.0, 99999.0, step_t)
+                        kf_crop, kf_split = resolve_active_framing_at_time(ws, kf_t)
+                        ax_k = sum(p.x for p in k_raw) / len(k_raw)
+                        ay_k = sum(p.y for p in k_raw) / len(k_raw)
+                        pref_b_k = bool(
+                            kf_split is not None
+                            and _point_in_crop(ax_k, ay_k, kf_split.bottomCrop)
+                            and not _point_in_crop(ax_k, ay_k, kf_split.topCrop)
+                        )
+                        k_proj = project_source_points_to_canvas(
+                            k_raw,
+                            target_aspect=ws.targetAspectRatio,
+                            source_width=src.width,
+                            source_height=src.height,
+                            crop=kf_crop,
+                            split_screen=kf_split,
+                            prefer_bottom_pane=pref_b_k,
+                        )
+                        proj_kfs.append(
+                            {
+                                "t": round(kf_t, 3),
+                                "points": [{"x": p.x, "y": p.y} for p in k_proj],
+                            }
+                        )
+                if len(proj_kfs) >= 2:
+                    params["keyframes"] = proj_kfs
         elif action == "add_zoom_effect":
             fx = _clamp(params.get("focus_x"), 0.0, 1.0, 0.5)
             fy = _clamp(params.get("focus_y"), 0.0, 1.0, 0.5)
+            params["_raw_focus_x"] = fx
+            params["_raw_focus_y"] = fy
             prefer_bottom = bool(
-                split is not None
-                and _point_in_crop(fx, fy, split.bottomCrop)
-                and not _point_in_crop(fx, fy, split.topCrop)
+                step_split is not None
+                and _point_in_crop(fx, fy, step_split.bottomCrop)
+                and not _point_in_crop(fx, fy, step_split.topCrop)
             )
             projected = project_source_points_to_canvas(
                 [DrawingPoint(x=fx, y=fy)],
                 target_aspect=ws.targetAspectRatio,
                 source_width=src.width,
                 source_height=src.height,
-                crop=static_crop,
-                split_screen=split,
+                crop=step_crop,
+                split_screen=step_split,
                 prefer_bottom_pane=prefer_bottom,
             )
             if projected:
@@ -1541,7 +1741,7 @@ def _ground_moment_spatial_target(
                 'Return VALID JSON ONLY: {"proposal_id": <int or null>, "box_2d": [ymin, xmin, ymax, xmax]} (0..1000 integers).'
             )
             g_client = genai.Client(api_key=gemini_key, http_options=types.HttpOptions(timeout=20000))
-            for gm in get_gemini_models_chain()[:2]:
+            for gm in get_gemini_models_chain()[:5]:
                 try:
                     resp = g_client.models.generate_content(
                         model=gm,
@@ -1588,7 +1788,10 @@ def _ground_moment_spatial_target(
         if frame_cv["insets"] and any(
             k in (target_desc or "").lower() for k in ("facecam", "webcam", "cam", "inset", "streamer", "creator", "face")
         ):
-            ins0 = frame_cv["insets"][0]
+            ins0 = next(
+                (ins for ins in frame_cv["insets"] if ins.get("has_face")),
+                frame_cv["insets"][0],
+            )
             raw_box = {"x": float(ins0["x"]), "y": float(ins0["y"]), "w": float(ins0["w"]), "h": float(ins0["h"])}
             is_inset = True
             face_anchor = ins0.get("face_anchor")
@@ -1639,6 +1842,226 @@ def _ground_moment_spatial_target(
     }
 
 
+def _format_live_canvas_framing_state(project_state: ProjectState) -> str:
+    """Formats live aspect ratio, split-screen, static/timed crop, and timedCrops for Vision prompts."""
+    ws = project_state.workspaceState
+    parts = [f"AspectRatio={ws.targetAspectRatio}"]
+    has_framing = False
+    if ws.splitScreen is not None and ws.splitScreen.enabled:
+        has_framing = True
+        ss = ws.splitScreen
+        ss_desc = (
+            f"SplitScreen=ENABLED(mode={ss.mode}, topRatio={ss.topRatio:.2f}, "
+            f"topCrop=({ss.topCrop.x:.2f},{ss.topCrop.y:.2f},{ss.topCrop.w:.2f},{ss.topCrop.h:.2f}), "
+            f"bottomCrop=({ss.bottomCrop.x:.2f},{ss.bottomCrop.y:.2f},{ss.bottomCrop.w:.2f},{ss.bottomCrop.h:.2f})"
+        )
+        if ss.start is not None and ss.end is not None:
+            ss_desc += f", start={ss.start:.2f}, end={ss.end:.2f}"
+        ss_desc += ")"
+        parts.append(ss_desc)
+    if ws.crop is not None:
+        has_framing = True
+        parts.append(
+            f"Crop=ACTIVE(x={ws.crop.x:.2f},y={ws.crop.y:.2f},w={ws.crop.w:.2f},h={ws.crop.h:.2f},"
+            f"fit={ws.crop.fitMode},start={ws.crop.start},end={ws.crop.end})"
+        )
+    if ws.timedCrops:
+        has_framing = True
+        tc_strs = [
+            f"({tc.x:.2f},{tc.y:.2f},{tc.w:.2f},{tc.h:.2f},fit={tc.fitMode},t={tc.start}-{tc.end})"
+            for tc in ws.timedCrops[:12]
+        ]
+        parts.append(f"TimedCrops=[{'; '.join(tc_strs)}]")
+    if not has_framing:
+        parts.append("Crop=NONE(full source container)")
+    return ", ".join(parts)
+
+
+def _has_live_canvas_edits(project_state: ProjectState) -> bool:
+    """Returns True when the canvas differs from an untouched 16:9 full-frame container."""
+    ws = project_state.workspaceState
+    tracks = project_state.tracks
+    return bool(
+        (ws.splitScreen is not None and ws.splitScreen.enabled)
+        or ws.crop is not None
+        or bool(ws.timedCrops)
+        or ws.targetAspectRatio != "16:9"
+        or bool(tracks.drawings)
+        or bool(tracks.zooms)
+    )
+
+
+def _summarize_active_drawings(project_state: ProjectState, limit: int = 15) -> List[Dict[str, Any]]:
+    """Builds a compact JSON-friendly summary of active `tracks.drawings` for Vision prompts."""
+    out: List[Dict[str, Any]] = []
+    for d in (project_state.tracks.drawings or [])[:limit]:
+        out.append(
+            {
+                "id": d.id,
+                "tool": d.tool,
+                "start": round(float(d.start), 2),
+                "end": round(float(d.end), 2),
+                "color": d.color,
+                "points": [{"x": round(float(p.x), 3), "y": round(float(p.y), 3)} for p in (d.points or [])[:8]],
+                "keyframe_count": len(d.keyframes or []),
+            }
+        )
+    return out
+
+
+def _pick_composed_preview_frame(
+    project_state: ProjectState,
+    source_mp4: Optional[Path],
+    cv_analysis: Optional[Dict[str, Any]],
+    max_dim: int = 720,
+) -> Tuple[Optional[np.ndarray], float]:
+    """
+    Chooses a representative raw RGB frame and timeline timestamp for rendering the live
+    composed preview, preferring an active `timedCrops` / `drawings` / `zooms` window if
+    `rep_frame_ts` falls outside all active timed windows.
+    """
+    ws = project_state.workspaceState
+    tracks = project_state.tracks
+    rep_rgb = (cv_analysis or {}).get("rep_frame_rgb")
+    rep_ts = float((cv_analysis or {}).get("rep_frame_ts", 0.0) if cv_analysis else 0.0)
+
+    timed_windows: List[Tuple[float, float]] = []
+    for tc in ws.timedCrops or []:
+        if tc.start is not None and tc.end is not None and float(tc.end) > float(tc.start):
+            timed_windows.append((float(tc.start), float(tc.end)))
+    if (
+        ws.crop is not None
+        and ws.crop.start is not None
+        and ws.crop.end is not None
+        and float(ws.crop.end) > float(ws.crop.start)
+    ):
+        timed_windows.append((float(ws.crop.start), float(ws.crop.end)))
+    for d in tracks.drawings or []:
+        if float(d.end) > float(d.start) + 0.05:
+            timed_windows.append((float(d.start), float(d.end)))
+    for z in tracks.zooms or []:
+        if float(z.end) > float(z.start) + 0.05:
+            timed_windows.append((float(z.start), float(z.end)))
+
+    def _in_any_window(t: float) -> bool:
+        return any(s <= t <= e for s, e in timed_windows)
+
+    target_ts = rep_ts
+    if timed_windows and not _in_any_window(rep_ts):
+        playhead = float(ws.playheadPosition or 0.0)
+        if _in_any_window(playhead):
+            target_ts = playhead
+        else:
+            s0, e0 = timed_windows[0]
+            target_ts = (s0 + e0) * 0.5
+
+    if rep_rgb is None or abs(target_ts - rep_ts) > 0.35:
+        if source_mp4 is not None and source_mp4.is_file() and tracks.clips:
+            try:
+                decoded = decode_timeline_frame_pyav(
+                    source_mp4, tracks.clips, target_ts, max_dim=max_dim
+                )
+                if decoded is not None:
+                    return decoded, round(target_ts, 2)
+            except Exception:
+                pass
+    return rep_rgb, round(rep_ts, 2)
+
+
+def _build_visual_planner_cache_keys(
+    project_state: ProjectState,
+    prompt: str,
+    deep_think: bool,
+    include_crop: bool,
+    include_aspect_pad: bool,
+    sfx_assets: Optional[List[SfxAsset]],
+    director_brief: Optional[Dict[str, Any]],
+) -> Tuple[str, str]:
+    """Builds `(kf_cache_key, plan_cache_key)` incorporating crops, timedCrops, splitScreen, zooms, and drawings."""
+    ws = project_state.workspaceState
+    tracks = project_state.tracks
+
+    crop_obj = ws.crop if include_crop else None
+    crop_sig = (
+        f"{crop_obj.x:.3f},{crop_obj.y:.3f},{crop_obj.w:.3f},{crop_obj.h:.3f},"
+        f"{crop_obj.fitMode},{crop_obj.start},{crop_obj.end},{len(crop_obj.keyframes or [])}"
+        if crop_obj is not None
+        else "nocrop"
+    )
+    split_obj = ws.splitScreen
+    if split_obj is not None and split_obj.enabled:
+        tc_s = split_obj.topCrop
+        bc_s = split_obj.bottomCrop
+        top_sid = split_obj.topPanel.sourceId if split_obj.topPanel is not None else "primary"
+        bot_sid = split_obj.bottomPanel.sourceId if split_obj.bottomPanel is not None else "primary"
+        split_sig = (
+            f"split:{split_obj.mode}:{split_obj.topRatio:.2f}:{top_sid}:{bot_sid}:"
+            f"{split_obj.start}:{split_obj.end}:"
+            f"{tc_s.x:.2f},{tc_s.y:.2f},{tc_s.w:.2f},{tc_s.h:.2f},{tc_s.fitMode}:"
+            f"{bc_s.x:.2f},{bc_s.y:.2f},{bc_s.w:.2f},{bc_s.h:.2f},{bc_s.fitMode}"
+        )
+    else:
+        split_sig = "nosplit"
+
+    timed_crops_sig = (
+        "|".join(
+            f"{tc.x:.2f},{tc.y:.2f},{tc.w:.2f},{tc.h:.2f},{tc.fitMode},{tc.start},{tc.end},{len(tc.keyframes or [])}"
+            for tc in (ws.timedCrops or [])[:15]
+        )
+        or "notimedcrops"
+    )
+    zooms_sig = (
+        ",".join(
+            f"{z.id}:{z.start:.2f}-{z.end:.2f}:{z.kind}:{z.startScale:.2f}->{z.endScale:.2f}@{z.focusX:.2f},{z.focusY:.2f}:{z.easing}"
+            for z in (tracks.zooms or [])[:15]
+        )
+        or "nozooms"
+    )
+    drawings_sig = (
+        "|".join(
+            f"{d.id}:{d.tool}:{d.start:.2f}-{d.end:.2f}:{d.color}:{d.strokeWidth}:{d.opacity:.2f}:"
+            f"{','.join(f'{p.x:.3f},{p.y:.3f}' for p in (d.points or [])[:6])}:{len(d.keyframes or [])}"
+            for d in (tracks.drawings or [])[:15]
+        )
+        or "nodrawings"
+    )
+    clips_sig = "|".join(
+        f"{c.id}:{c.sourceStart:.2f}-{c.sourceEnd:.2f}@{getattr(c, 'speed', 1.0) or 1.0:.2f}"
+        for c in tracks.clips
+    )
+    view_mode_sig = (
+        f"{ws.targetAspectRatio}::{split_sig}"
+        if include_aspect_pad
+        else f"rawcrop::{ws.targetAspectRatio}"
+    )
+    composed_state_sig = (
+        f"{timed_crops_sig}::{zooms_sig}::{drawings_sig}" if include_aspect_pad else "raw"
+    )
+    mode_tag = "deep" if deep_think else "fast"
+    kf_cache_key = (
+        f"{project_state.projectId}::{mode_tag}::{view_mode_sig}::{crop_sig}::{composed_state_sig}::{clips_sig}"
+    )
+    sfx_sig = "|".join(
+        f"{a.id}:{a.name}:{','.join(a.tags[:4])}:{(a.use_case or a.description)[:40]}"
+        for a in (sfx_assets or [])[:25]
+    )
+    playhead_sig = round(float(ws.playheadPosition or 0.0), 1)
+    timed_crop_obj = ws.crop
+    timed_crop_sig = (
+        f"{timed_crop_obj.x:.2f},{timed_crop_obj.y:.2f},{timed_crop_obj.w:.2f},{timed_crop_obj.h:.2f},"
+        f"{timed_crop_obj.fitMode},{timed_crop_obj.start},{timed_crop_obj.end},{len(timed_crop_obj.keyframes or [])}"
+        if timed_crop_obj is not None
+        else "none"
+    )
+    brief_sig = str((director_brief or {}).get("vision_brief") or "").strip().lower()
+    sec_sig = ",".join(sv.id for sv in (project_state.secondaryVideos or []))
+    plan_cache_key = (
+        f"{kf_cache_key}::{sfx_sig}::{playhead_sig}::{timed_crop_sig}::{timed_crops_sig}::"
+        f"{split_sig}::{zooms_sig}::{drawings_sig}::{sec_sig}::{prompt.strip().lower()}::{brief_sig}"
+    )
+    return kf_cache_key, plan_cache_key
+
+
 def _run_situational_av_pass1_and_pass2(
     prompt: str,
     project_state: ProjectState,
@@ -1682,12 +2105,19 @@ def _run_situational_av_pass1_and_pass2(
     shot_cuts = list((cv_analysis or {}).get("shot_cuts") or [])
     sfx_summary = build_live_sfx_catalog(sfx_assets)
     triggers = list((director_brief or {}).get("situational_triggers") or [])
+    cur_framing_desc = _format_live_canvas_framing_state(project_state)
+    active_zooms_summary = [z.model_dump() for z in (project_state.tracks.zooms or [])[:15]]
+    active_drawings_summary = _summarize_active_drawings(project_state)
 
     pass1_instruction = (
         "You are Pass 1 (Audio+Video Situational Event Detector) for an AI video editor.\n"
         f"Watch AND listen to the attached MP4 (timeline 0.00s to {total_tl_dur:.2f}s in 1:1 Timeline Seconds).\n"
         "You are given grounded multi-signal timing hints (`candidate_event_peaks` from 20Hz audio spikes, "
         "MediaPipe facial blendshape expression deltas, visual motion spikes, and shot cuts) plus the Whisper transcript.\n"
+        "- LIVE CANVAS FRAMING AWARENESS: The attached proxy MP4 shows the full uncropped timeline so you do not miss "
+        "off-crop events, while `Current Live Canvas Framing State` (and any attached `[Current Live Composed Workspace Preview]` image) "
+        "shows the exact crop, timedCrops, split-screen, zooms, and drawings currently visible to the user. Respect existing framing "
+        "so you do not place commentary/drawings on cropped-out regions or re-trigger conflicting framing.\n"
         "- Detect ALL genuine moments matching the user's situational trigger(s) or requested moment type.\n"
         "- STRICT SKIP RULE: If the user gave a conditional rule ('IF X happens -> do Y') and X genuinely does NOT happen "
         "anywhere in the video or audio, return `\"situational_moments\": []` and ZERO matching `planned_steps`!\n"
@@ -1713,26 +2143,53 @@ def _run_situational_av_pass1_and_pass2(
     pass1_prompt = (
         f"User Prompt: {prompt}\n"
         f"Stage 0 Situational Triggers: {json.dumps(triggers)}\n"
+        f"Current Live Canvas Framing State: {cur_framing_desc}\n"
         f"Target Aspect Ratio: {project_state.workspaceState.targetAspectRatio}\n"
         f"Total Timeline Duration: {total_tl_dur:.2f}s | Proxy Has Audio: {has_audio}\n"
+        f"Active Zoom Effects on Timeline: {json.dumps(active_zooms_summary)}\n"
+        f"Active Drawings on Timeline: {json.dumps(active_drawings_summary)}\n"
         f"Grounded Candidate Event Peaks (TL sec): {json.dumps(cand_peaks)}\n"
         f"Available Uploaded SFX Library: {json.dumps(sfx_summary)}\n"
         f"Timeline Transcript (TL sec):\n{transcript_tl_text[:3500]}\n"
     )
 
+    pass1_composed_jpeg: Optional[bytes] = None
+    pass1_preview_ts = 0.0
+    if _has_live_canvas_edits(project_state):
+        try:
+            p1_rgb, pass1_preview_ts = _pick_composed_preview_frame(
+                project_state, source_mp4, cv_analysis, max_dim=720
+            )
+            if p1_rgb is not None:
+                pass1_composed_jpeg = render_composed_canvas_frame(
+                    p1_rgb,
+                    project_state,
+                    tl_time=pass1_preview_ts,
+                    max_dim=720,
+                )
+        except Exception:
+            pass1_composed_jpeg = None
+
     video_part = types.Part(
         inline_data=types.Blob(data=proxy_bytes, mime_type="video/mp4"),
         video_metadata=types.VideoMetadata(fps=video_fps),
     )
+    pass1_contents: List[Any] = [video_part]
+    if pass1_composed_jpeg is not None:
+        pass1_contents.append(
+            f"[Current Live Composed Workspace Preview at TL={pass1_preview_ts:.2f}s ({cur_framing_desc}) — shows active crops/timedCrops/split/zooms/drawings on canvas]"
+        )
+        pass1_contents.append(types.Part.from_bytes(data=pass1_composed_jpeg, mime_type="image/jpeg"))
+    pass1_contents.append(pass1_prompt)
 
     raw_dict: Optional[Dict[str, Any]] = None
     used_model = ""
-    for g_model in get_gemini_models_chain()[:2]:
+    for g_model in get_gemini_models_chain()[:5]:
         try:
             g_client = genai.Client(api_key=gemini_key, http_options=types.HttpOptions(timeout=55000))
             resp = g_client.models.generate_content(
                 model=g_model,
-                contents=[video_part, pass1_prompt],
+                contents=pass1_contents,
                 config=types.GenerateContentConfig(
                     system_instruction=pass1_instruction,
                     response_mime_type="application/json",
@@ -1819,6 +2276,30 @@ def _run_situational_av_pass1_and_pass2(
                         }
                     )
                 if act in {"timed_crop", "crop"} or (wants_crop_prompt and act != "zoom" and act != "drawing"):
+                    is_face_subj = bool(grounded.get("face_anchor")) or any(
+                        kw in target_desc.lower()
+                        for kw in ("face", "person", "creator", "streamer", "reaction", "man", "woman", "guy", "girl", "speaker")
+                    )
+                    out_w, out_h = resolve_canvas_dimensions(aspect_ratio)
+                    tracked_kfs: List[Dict[str, float]] = []
+                    if not grounded.get("is_bounded_inset") and source_mp4.is_file():
+                        try:
+                            tracked_kfs = track_subject_crop_window(
+                                source_mp4,
+                                clips,
+                                peak_ts,
+                                raw_b,
+                                s_snap,
+                                e_snap,
+                                shot_cuts=shot_cuts,
+                                is_face_target=is_face_subj,
+                                is_bounded_inset=bool(grounded.get("is_bounded_inset")),
+                                panel_aspect=float(out_w) / max(1.0, float(out_h)),
+                            )
+                        except Exception:
+                            tracked_kfs = []
+                    if len(tracked_kfs) >= 2:
+                        sm["target_box"] = {**proj_c, "keyframes": tracked_kfs}
                     timed_crop_entries.append(
                         {
                             **proj_c,
@@ -1826,6 +2307,7 @@ def _run_situational_av_pass1_and_pass2(
                             "end": e_snap,
                             "trigger_matched": sm.get("trigger_matched") or "",
                             "evidence_summary": sm.get("evidence_summary") or "",
+                            **({"keyframes": tracked_kfs} if len(tracked_kfs) >= 2 else {}),
                         }
                     )
                 elif act == "zoom":
@@ -1928,6 +2410,13 @@ def _run_situational_av_pass1_and_pass2(
         for sm in sit_moments
     ]
 
+    _attach_drawing_keyframes_if_moving(
+        sanitized,
+        source_mp4,
+        project_state,
+        cv_analysis=cv_analysis,
+        is_raw_source=not include_aspect_pad,
+    )
     projected = project_visual_plan_to_canvas(
         sanitized,
         project_state,
@@ -1983,39 +2472,16 @@ def plan_visual_edits_with_gemini(
         wants_crop = ("crop" in prompt.lower()) or split_wants_crop or mentions_split_layout
     include_crop = not wants_crop
     include_aspect_pad = not wants_crop
-    crop_obj = project_state.workspaceState.crop if (include_crop and (project_state.workspaceState.crop is None or (project_state.workspaceState.crop.start is None and project_state.workspaceState.crop.end is None))) else None
-    crop_sig = (
-        f"{crop_obj.x:.3f},{crop_obj.y:.3f},{crop_obj.w:.3f},{crop_obj.h:.3f}"
-        if crop_obj is not None
-        else "nocrop"
-    )
-    clips_sig = "|".join(
-        f"{c.id}:{c.sourceStart:.2f}-{c.sourceEnd:.2f}@{getattr(c, 'speed', 1.0) or 1.0:.2f}"
-        for c in project_state.tracks.clips
-    )
-    view_mode_sig = (
-        project_state.workspaceState.targetAspectRatio if include_aspect_pad else "rawcrop"
-    )
-    mode_tag = "deep" if deep_think else "fast"
-    kf_cache_key = (
-        f"{project_state.projectId}::{mode_tag}::{view_mode_sig}::{crop_sig}::{clips_sig}"
+    kf_cache_key, plan_cache_key = _build_visual_planner_cache_keys(
+        project_state=project_state,
+        prompt=prompt,
+        deep_think=deep_think,
+        include_crop=include_crop,
+        include_aspect_pad=include_aspect_pad,
+        sfx_assets=sfx_assets,
+        director_brief=director_brief,
     )
     now_ts = time.time()
-    zooms_sig = ",".join(f"{z.id}:{z.start:.1f}" for z in (project_state.tracks.zooms or [])[:10])
-    sfx_sig = "|".join(
-        f"{a.id}:{a.name}:{','.join(a.tags[:4])}:{(a.use_case or a.description)[:40]}"
-        for a in (sfx_assets or [])[:25]
-    )
-    playhead_sig = round(float(project_state.workspaceState.playheadPosition or 0.0), 1)
-    timed_crop_obj = project_state.workspaceState.crop
-    timed_crop_sig = (
-        f"{timed_crop_obj.x:.2f},{timed_crop_obj.y:.2f},{timed_crop_obj.w:.2f},{timed_crop_obj.h:.2f},{timed_crop_obj.start},{timed_crop_obj.end}"
-        if timed_crop_obj is not None
-        else "none"
-    )
-    brief_sig = str((director_brief or {}).get("vision_brief") or "").strip().lower()
-    sec_sig = ",".join(sv.id for sv in (project_state.secondaryVideos or []))
-    plan_cache_key = f"{kf_cache_key}::{sfx_sig}::{playhead_sig}::{timed_crop_sig}::{zooms_sig}::{sec_sig}::{prompt.strip().lower()}::{brief_sig}"
 
     with _CACHE_LOCK:
         cached_plan = _VISUAL_PLAN_CACHE.get(plan_cache_key)
@@ -2089,22 +2555,78 @@ def plan_visual_edits_with_gemini(
                 if deep_think
                 else (6 if total_timeline_duration(project_state.tracks.clips) <= 22.0 else 8)
             )
-            if not include_aspect_pad and not include_crop and project_state.tracks.clips:
-                try:
-                    raw_frames, _, _ = sample_timeline_frames_pyav(
-                        source_mp4,
-                        project_state.tracks.clips,
-                        num_frames=frame_budget,
-                        max_dim=960 if deep_think else 720,
-                    )
-                    if raw_frames:
-                        total_tl_dur = round(total_timeline_duration(project_state.tracks.clips), 3)
-                        keyframes = [
-                            (round(ts, 2), encode_rgb_to_jpeg(rgb, quality=85))
-                            for ts, rgb in raw_frames
-                        ]
-                except Exception:
-                    keyframes = []
+            if project_state.tracks.clips:
+                is_dual_sec = is_dual_source_split(project_state.workspaceState.splitScreen)
+                if not include_aspect_pad and not include_crop:
+                    try:
+                        raw_frames, _, _ = sample_timeline_frames_pyav(
+                            source_mp4,
+                            project_state.tracks.clips,
+                            num_frames=frame_budget,
+                            max_dim=960 if deep_think else 720,
+                        )
+                        if raw_frames:
+                            total_tl_dur = round(total_timeline_duration(project_state.tracks.clips), 3)
+                            keyframes = [
+                                (round(ts, 2), encode_rgb_to_jpeg(rgb, quality=85))
+                                for ts, rgb in raw_frames
+                            ]
+                    except Exception:
+                        keyframes = []
+                elif not is_dual_sec:
+                    try:
+                        raw_frames, _, _ = sample_timeline_frames_pyav(
+                            source_mp4,
+                            project_state.tracks.clips,
+                            num_frames=frame_budget,
+                            max_dim=960 if deep_think else 720,
+                        )
+                        if raw_frames:
+                            total_tl_dur = round(total_timeline_duration(project_state.tracks.clips), 3)
+                            comp_dim = 960 if deep_think else 720
+                            # Ensure any active timedCrops / drawings window has at least one composed keyframe
+                            sampled_ts = [float(t_s) for t_s, _ in raw_frames]
+                            extra_windows: List[Tuple[float, float]] = []
+                            for tc_w in project_state.workspaceState.timedCrops or []:
+                                if tc_w.start is not None and tc_w.end is not None and float(tc_w.end) > float(tc_w.start):
+                                    extra_windows.append((float(tc_w.start), float(tc_w.end)))
+                            for dr_w in project_state.tracks.drawings or []:
+                                if float(dr_w.end) > float(dr_w.start) + 0.05:
+                                    extra_windows.append((float(dr_w.start), float(dr_w.end)))
+                            added_extra = 0
+                            for ws_t, we_t in extra_windows:
+                                if added_extra >= 2:
+                                    break
+                                cs = max(0.0, ws_t)
+                                ce = min(total_tl_dur, we_t)
+                                if ce <= cs:
+                                    continue
+                                if any(cs <= st_t <= ce for st_t in sampled_ts):
+                                    continue
+                                mid_t = round((cs + ce) * 0.5, 2)
+                                extra_rgb = decode_timeline_frame_pyav(
+                                    source_mp4, project_state.tracks.clips, mid_t, max_dim=comp_dim
+                                )
+                                if extra_rgb is not None:
+                                    raw_frames.append((mid_t, extra_rgb))
+                                    sampled_ts.append(mid_t)
+                                    added_extra += 1
+                            if added_extra:
+                                raw_frames.sort(key=lambda item: float(item[0]))
+                            keyframes = [
+                                (
+                                    round(ts, 2),
+                                    render_composed_canvas_frame(
+                                        rgb,
+                                        project_state,
+                                        tl_time=ts,
+                                        max_dim=comp_dim,
+                                    ),
+                                )
+                                for ts, rgb in raw_frames
+                            ]
+                    except Exception:
+                        keyframes = []
             if not keyframes:
                 print("[VisualPlanner] Building timeline proxy & keyframes...", flush=True)
                 proxy_mp4, total_tl_dur = _build_timeline_proxy_video(
@@ -2277,16 +2799,37 @@ def plan_visual_edits_with_gemini(
                 "Grounded Multi-Signal Event Peaks (20Hz audio spikes, expression deltas, motion & cuts in TL sec):\n"
                 f"{json.dumps(cv_analysis['candidate_event_peaks'])}\n"
             )
+        cur_framing_desc = _format_live_canvas_framing_state(project_state)
+        active_drawings_summary = _summarize_active_drawings(project_state)
+        composed_preview_jpeg: Optional[bytes] = None
+        composed_preview_ts = float(cv_analysis.get("rep_frame_ts", 0.0) if cv_analysis else 0.0)
+        if _has_live_canvas_edits(project_state):
+            try:
+                preview_rgb, composed_preview_ts = _pick_composed_preview_frame(
+                    project_state, source_mp4, cv_analysis, max_dim=720
+                )
+                if preview_rgb is not None:
+                    composed_preview_jpeg = render_composed_canvas_frame(
+                        preview_rgb,
+                        project_state,
+                        tl_time=composed_preview_ts,
+                        max_dim=720,
+                    )
+            except Exception:
+                composed_preview_jpeg = None
+
         prompt_context = (
             f"{director_block}"
             f"{som_summary_block}"
             f"{cand_peaks_block}"
             f"{clip_notes_block}"
             f"User Prompt: {prompt}\n"
+            f"Current Live Canvas Framing State: {cur_framing_desc}\n"
             f"Target Aspect Ratio: {project_state.workspaceState.targetAspectRatio}\n"
             f"Total Timeline Duration: {total_tl_dur:.2f}s\n"
             f"Current Playhead (TL): {project_state.workspaceState.playheadPosition:.2f}s\n"
             f"Active Zoom Effects on Timeline: {json.dumps(active_zooms_summary)}\n"
+            f"Active Drawings on Timeline: {json.dumps(active_drawings_summary)}\n"
             f"Available Uploaded SFX Library: {json.dumps(sfx_summary)}\n"
             f"Timeline Transcript (TL sec):\n{transcript_tl_text[:3500]}\n"
         )
@@ -2329,6 +2872,13 @@ def plan_visual_edits_with_gemini(
                 for pval in (sanitized.get("panel_crops") or {}).values():
                     if isinstance(pval, dict):
                         pval.pop("_from_proposal", None)
+            _attach_drawing_keyframes_if_moving(
+                sanitized,
+                source_mp4,
+                project_state,
+                cv_analysis=cv_analysis,
+                is_raw_source=not include_aspect_pad,
+            )
             return project_visual_plan_to_canvas(
                 sanitized,
                 project_state,
@@ -2340,6 +2890,11 @@ def plan_visual_edits_with_gemini(
             gemini_cands: List[Dict[str, Any]] = []
             if has_gemini:
                 gem_parts: List[Any] = []
+                if composed_preview_jpeg is not None and not include_aspect_pad:
+                    gem_parts.append(
+                        f"[Current Live Composed Workspace Preview at TL={composed_preview_ts:.2f}s ({cur_framing_desc}) — shows how crops/timedCrops/aspect/split/zooms/drawings currently look to the user]"
+                    )
+                    gem_parts.append(types.Part.from_bytes(data=composed_preview_jpeg, mime_type="image/jpeg"))
                 if som_jpeg is not None:
                     gem_parts.append("[Set-of-Mark Spatial Reference Frame with numbered proposals [1], [2], ... and 0..1000 coordinate ruler]")
                     gem_parts.append(types.Part.from_bytes(data=som_jpeg, mime_type="image/jpeg"))
@@ -2347,7 +2902,7 @@ def plan_visual_edits_with_gemini(
                     gem_parts.append(f"[Frame at Timeline TL={ts:.2f}s]")
                     gem_parts.append(types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"))
                 gem_contents: List[Any] = [*gem_parts, prompt_context]
-                for g_model in get_gemini_models_chain()[:3]:
+                for g_model in get_gemini_models_chain()[:5]:
                     def _run_gem(m_id: str = g_model) -> str:
                         g_client = genai.Client(
                             api_key=gemini_key, http_options=types.HttpOptions(timeout=45000)
@@ -2366,25 +2921,29 @@ def plan_visual_edits_with_gemini(
 
             nvidia_cands: List[Dict[str, Any]] = []
             if has_nvidia:
-                nv_frames = (
-                    [(cv_analysis.get("rep_frame_ts", 0.0) if cv_analysis else 0.0, som_jpeg)] + keyframes
-                    if som_jpeg is not None
-                    else keyframes
-                )
+                nv_frames: List[Tuple[float, bytes]] = []
+                if composed_preview_jpeg is not None and not include_aspect_pad:
+                    nv_frames.append((composed_preview_ts, composed_preview_jpeg))
+                if som_jpeg is not None:
+                    nv_frames.append(
+                        (float(cv_analysis.get("rep_frame_ts", 0.0) if cv_analysis else 0.0), som_jpeg)
+                    )
+                nv_frames.extend(keyframes)
                 nv_content = build_nvidia_vision_user_content(prompt_context, nv_frames)
                 nv_messages = [
                     {"role": "system", "content": planner_instruction},
                     {"role": "user", "content": nv_content},
                 ]
-                for n_model in get_nvidia_vision_models_chain()[:3]:
+                for n_model in get_nvidia_vision_models_chain()[:4]:
                     def _run_nv(m_id: str = n_model) -> str:
-                        # Keep reasoning enabled for smart video inspection with generous token/time headroom
+                        # Disable CoT thinking so NVIDIA VLMs return direct JSON content instead of exhausting tokens in reasoning_content
                         return call_nvidia_chat(
                             model_id=m_id,
                             messages=nv_messages,
                             temperature=0.2,
-                            max_tokens=4096 if deep_think else 3072,
+                            max_tokens=3072 if deep_think else 2048,
                             timeout=55.0 if deep_think else 30.0,
+                            enable_thinking=False,
                         )
                     nvidia_cands.append({"provider": "nvidia", "model": n_model, "fn": _run_nv})
 
@@ -2439,7 +2998,7 @@ def plan_visual_edits_with_gemini(
                                         for _, jb in sec_kf:
                                             sec_parts.append(types.Part.from_bytes(data=jb, mime_type="image/jpeg"))
                                         sec_parts.append(sec_user)
-                                        for gm in get_gemini_models_chain()[:2]:
+                                        for gm in get_gemini_models_chain()[:5]:
                                             def _run_sec_gem(m_id: str = gm, parts: List[Any] = sec_parts) -> str:
                                                 gc = genai.Client(api_key=gemini_key, http_options=types.HttpOptions(timeout=30000))
                                                 r = gc.models.generate_content(
@@ -2455,7 +3014,7 @@ def plan_visual_edits_with_gemini(
                                             sec_cands.append({"provider": "gemini", "model": gm, "fn": _run_sec_gem})
                                     if has_nvidia:
                                         nv_sec = build_nvidia_vision_user_content(sec_user, sec_kf)
-                                        for nm in get_nvidia_vision_models_chain()[:2]:
+                                        for nm in get_nvidia_vision_models_chain()[:4]:
                                             def _run_sec_nv(m_id: str = nm, content: Any = nv_sec) -> str:
                                                 return call_nvidia_chat(
                                                     model_id=m_id,
@@ -2463,6 +3022,7 @@ def plan_visual_edits_with_gemini(
                                                     temperature=0.1,
                                                     max_tokens=1024,
                                                     timeout=25.0,
+                                                    enable_thinking=False,
                                                 )
                                             sec_cands.append({"provider": "nvidia", "model": nm, "fn": _run_sec_nv})
                                     if sec_cands:
@@ -2526,7 +3086,7 @@ def plan_visual_edits_with_gemini(
                             uploaded_file = client.files.get(name=uploaded_file.name)
                     state_final = str(getattr(uploaded_file, "state", "") or "").upper()
                     if "FAILED" not in state_final and "PROCESSING" not in state_final:
-                        for model_id in get_gemini_models_chain()[:2]:
+                        for model_id in get_gemini_models_chain()[:5]:
                             try:
                                 resp = client.models.generate_content(
                                     model=model_id,

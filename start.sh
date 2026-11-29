@@ -42,7 +42,7 @@ if [ ! -x "backend/.venv/bin/python" ]; then
   python3 -m venv "backend/.venv"
   "backend/.venv/bin/python" -m pip install --no-cache-dir --upgrade pip
   "backend/.venv/bin/python" -m pip install --no-cache-dir -r "backend/requirements.txt"
-elif ! "backend/.venv/bin/python" -c "import fastapi, uvicorn, yt_dlp" >/dev/null 2>&1; then
+elif ! "backend/.venv/bin/python" -c "import fastapi, uvicorn, yt_dlp, av, cv2, mediapipe" >/dev/null 2>&1; then
   echo "[INFO] Installing missing backend Python dependencies..."
   "backend/.venv/bin/python" -m pip install --no-cache-dir -r "backend/requirements.txt"
 fi

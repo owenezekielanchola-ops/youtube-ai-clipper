@@ -80,12 +80,18 @@ export interface DrawingPoint {
   y: number;
 }
 
+export interface DrawingKeyframe {
+  t: number;
+  points: DrawingPoint[];
+}
+
 export interface DrawingItem {
   id: string;
   start: number;
   end: number;
   tool: DrawingTool;
   points: DrawingPoint[];
+  keyframes?: DrawingKeyframe[];
   color: string;
   strokeWidth: number;
   opacity: number;
@@ -157,6 +163,14 @@ export interface TimeRange {
 
 export type CropFitMode = 'contain' | 'cover';
 
+export interface CropKeyframe {
+  t: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface VideoCropRect {
   x: number;
   y: number;
@@ -165,6 +179,7 @@ export interface VideoCropRect {
   start?: number;
   end?: number;
   fitMode?: CropFitMode;
+  keyframes?: CropKeyframe[];
 }
 
 export type SplitScreenMode = 'vertical_stack' | 'vertical' | 'horizontal';

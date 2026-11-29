@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import threading
 import time
@@ -7,7 +8,7 @@ import uuid
 from collections import OrderedDict
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import av
 import cv2
@@ -132,7 +133,7 @@ def _get_haar_cascade() -> Optional[Any]:
 
 def _get_face_detector(models_dir: Optional[Path] = None) -> Optional[Any]:
     global _FACE_DETECTOR_INSTANCE, _FACE_DETECTOR_INIT_FAILED
-    if _FACE_DETECTOR_INSTANCE is not None:
+    if _FACE_DETECTOR_INSTANCE is not None and models_dir is None:
         return _FACE_DETECTOR_INSTANCE
     if _FACE_DETECTOR_INIT_FAILED and models_dir is None:
         return None
@@ -170,7 +171,7 @@ def _get_face_detector(models_dir: Optional[Path] = None) -> Optional[Any]:
 
 def _get_face_landmarker(models_dir: Optional[Path] = None) -> Optional[Any]:
     global _FACE_LANDMARKER_INSTANCE, _FACE_LANDMARKER_INIT_FAILED
-    if _FACE_LANDMARKER_INSTANCE is not None:
+    if _FACE_LANDMARKER_INSTANCE is not None and models_dir is None:
         return _FACE_LANDMARKER_INSTANCE
     if _FACE_LANDMARKER_INIT_FAILED and models_dir is None:
         return None
@@ -446,7 +447,6 @@ def extract_clip_audio_energy_20hz(
                 return empty_res
             a_stream = a_streams[0]
             tb = float(a_stream.time_base) if a_stream.time_base else 1.0 / float(a_stream.rate or sample_rate)
-            resampler = av.AudioResampler(format="flt", layout="mono", rate=sample_rate)
 
             all_rms: List[float] = []
             all_times: List[float] = []
@@ -460,7 +460,9 @@ def extract_clip_audio_energy_20hz(
                 clip_dur_tl = float(clip.duration) if float(clip.duration or 0.0) > 0 else (src_e - src_s) / spd
                 n_bins = max(1, int(round(clip_dur_tl * hz)))
 
-                # Collect samples overlapping [src_s, src_e]
+                # Fresh resampler per clip so buffered samples never bleed across seeks
+                resampler = av.AudioResampler(format="flt", layout="mono", rate=sample_rate)
+
                 try:
                     seek_sec = max(0.0, src_s - 0.25)
                     container.seek(int(seek_sec * av.time_base), any_frame=False, backward=True)
@@ -470,37 +472,39 @@ def extract_clip_audio_energy_20hz(
                     except Exception:
                         pass
 
-                pcm_chunks: List[np.ndarray] = []
+                expected_src_samples = max(1, int(round((src_e - src_s) * sample_rate)))
+                pcm = np.zeros(expected_src_samples, dtype=np.float32)
                 cur_pts = 0.0
-                for frame in container.decode(a_stream):
-                    f_pts = float(frame.pts * tb) if frame.pts is not None else cur_pts
-                    res_frames = resampler.resample(frame)
+
+                def _write_resampled(res_frames: List[Any], base_pts: float) -> float:
+                    pts_cursor = base_pts
                     for rf in res_frames:
                         arr = rf.to_ndarray().reshape(-1).astype(np.float32, copy=False)
                         if arr.size == 0:
                             continue
                         f_dur = float(arr.size) / float(sample_rate)
-                        f_end = f_pts + f_dur
-                        if f_end > src_s and f_pts < src_e:
-                            i0 = max(0, int(round((src_s - f_pts) * sample_rate)))
-                            i1 = min(arr.size, int(round((src_e - f_pts) * sample_rate)))
-                            if i1 > i0:
-                                pcm_chunks.append(arr[i0:i1])
-                        f_pts = f_end
-                    cur_pts = f_pts
+                        f_end = pts_cursor + f_dur
+                        if f_end > src_s and pts_cursor < src_e:
+                            i0 = max(0, int(round((src_s - pts_cursor) * sample_rate)))
+                            i1 = min(arr.size, int(round((src_e - pts_cursor) * sample_rate)))
+                            dst0 = max(0, int(round((max(pts_cursor, src_s) - src_s) * sample_rate)))
+                            n_copy = min(max(0, i1 - i0), max(0, expected_src_samples - dst0))
+                            if n_copy > 0:
+                                pcm[dst0 : dst0 + n_copy] = arr[i0 : i0 + n_copy]
+                        pts_cursor = f_end
+                    return pts_cursor
+
+                for frame in container.decode(a_stream):
+                    f_pts = float(frame.pts * tb) if frame.pts is not None else cur_pts
+                    res_frames = resampler.resample(frame)
+                    cur_pts = _write_resampled(res_frames, f_pts)
                     if cur_pts >= src_e + 0.05:
                         break
-
-                if pcm_chunks:
-                    pcm = np.concatenate(pcm_chunks)
                 else:
-                    pcm = np.zeros(max(1, int(round((src_e - src_s) * sample_rate))), dtype=np.float32)
-
-                expected_src_samples = max(1, int(round((src_e - src_s) * sample_rate)))
-                if pcm.size < expected_src_samples:
-                    pcm = np.pad(pcm, (0, expected_src_samples - pcm.size))
-                elif pcm.size > expected_src_samples:
-                    pcm = pcm[:expected_src_samples]
+                    try:
+                        _write_resampled(resampler.resample(None), cur_pts)
+                    except Exception:
+                        pass
 
                 edges = np.linspace(0, pcm.size, n_bins + 1, dtype=np.int64)
                 for b_idx in range(n_bins):
@@ -530,12 +534,12 @@ def extract_clip_audio_energy_20hz(
     spike_thresh = max(med + 4.0 * max(mad, 1e-4), mean_v + 1.5 * max(std_v, 1e-4))
     max_rms = max(float(rms_arr.max()), 1e-4)
 
-    peak_times: List[float] = []
+    peak_items: List[Tuple[int, float]] = []
     for i, val in enumerate(rms_arr):
         if float(val) >= spike_thresh and float(val) > 1e-3:
             t_val = all_times[i]
-            if not peak_times or (t_val - peak_times[-1]) >= 0.4:
-                peak_times.append(t_val)
+            if not peak_items or (t_val - peak_items[-1][1]) >= 0.4:
+                peak_items.append((i, t_val))
 
     # Sudden loudness jumps (high positive onset flux)
     med_on = float(np.median(onset))
@@ -544,15 +548,15 @@ def extract_clip_audio_energy_20hz(
     std_on = float(np.std(onset))
     jump_thresh = max(med_on + 4.0 * max(mad_on, 1e-4), mean_on + 2.0 * max(std_on, 1e-4))
     max_on = max(float(onset.max()), 1e-4)
-    jump_times: List[float] = []
+    jump_items: List[Tuple[int, float]] = []
     for i, ov in enumerate(onset):
         if float(ov) >= jump_thresh and float(rms_arr[i]) > 2e-3:
             t_val = all_times[i]
-            if not jump_times or (t_val - jump_times[-1]) >= 0.4:
-                jump_times.append(t_val)
+            if not jump_items or (t_val - jump_items[-1][1]) >= 0.4:
+                jump_items.append((i, t_val))
 
     # Abrupt silence-to-spike onset timestamps (quiet >=0.4s window immediately before spike)
-    silence_to_spike_times: List[float] = []
+    silence_items: List[Tuple[int, float]] = []
     quiet_pre_bins = max(4, int(round(0.45 * hz)))
     for i, val in enumerate(rms_arr):
         if float(val) < max(spike_thresh * 0.75, 0.025) or float(val) <= 2e-3:
@@ -564,12 +568,15 @@ def extract_clip_audio_energy_20hz(
         pre_med = float(np.median(rms_arr[pre_lo:pre_hi]))
         if pre_med <= max(med * 0.7, 0.015) and pre_med < float(val) * 0.35:
             t_val = all_times[i]
-            if not silence_to_spike_times or (t_val - silence_to_spike_times[-1]) >= 0.5:
-                silence_to_spike_times.append(t_val)
+            if not silence_items or (t_val - silence_items[-1][1]) >= 0.5:
+                silence_items.append((i, t_val))
+
+    peak_times = [t_val for _, t_val in peak_items]
+    jump_times = [t_val for _, t_val in jump_items]
+    silence_to_spike_times = [t_val for _, t_val in silence_items]
 
     audio_events: List[Dict[str, Any]] = []
-    for t_val in peak_times:
-        idx = min(len(rms_arr) - 1, max(0, int(round((t_val - (0.5 * bin_dur_tl)) * hz))))
+    for idx, t_val in peak_items:
         audio_events.append(
             {
                 "timestamp": t_val,
@@ -577,8 +584,7 @@ def extract_clip_audio_energy_20hz(
                 "intensity": round(min(1.0, float(rms_arr[idx]) / max_rms), 3),
             }
         )
-    for t_val in jump_times:
-        idx = min(len(onset) - 1, max(0, int(round((t_val - (0.5 * bin_dur_tl)) * hz))))
+    for idx, t_val in jump_items:
         audio_events.append(
             {
                 "timestamp": t_val,
@@ -586,8 +592,7 @@ def extract_clip_audio_energy_20hz(
                 "intensity": round(min(1.0, float(onset[idx]) / max_on), 3),
             }
         )
-    for t_val in silence_to_spike_times:
-        idx = min(len(rms_arr) - 1, max(0, int(round((t_val - (0.5 * bin_dur_tl)) * hz))))
+    for idx, t_val in silence_items:
         audio_events.append(
             {
                 "timestamp": t_val,
@@ -1038,9 +1043,85 @@ def _analyze_faces_and_classify_insets(
     face_sample_indices = list(range(0, len(frames), step))[:8]
     tracks: List[Dict[str, Any]] = []
 
-    for f_idx in face_sample_indices:
+    def _upscale_roi_if_small(crop_rgb: np.ndarray, min_max_dim: int = 320) -> np.ndarray:
+        cur_max = max(crop_rgb.shape[:2])
+        if cur_max <= 0 or cur_max >= min_max_dim:
+            return np.ascontiguousarray(crop_rgb)
+        scale = float(min_max_dim) / float(cur_max)
+        nw = max(32, int(round(crop_rgb.shape[1] * scale)))
+        nh = max(32, int(round(crop_rgb.shape[0] * scale)))
+        return np.ascontiguousarray(cv2.resize(crop_rgb, (nw, nh), interpolation=cv2.INTER_CUBIC))
+
+    def _scan_roi_faces(
+        full_rgb: np.ndarray,
+        rx0_n: float,
+        ry0_n: float,
+        rx1_n: float,
+        ry1_n: float,
+    ) -> List[Dict[str, Any]]:
+        hf, wf = full_rgb.shape[:2]
+        x0 = max(0, min(wf - 2, int(round(rx0_n * wf))))
+        y0 = max(0, min(hf - 2, int(round(ry0_n * hf))))
+        x1 = max(x0 + 2, min(wf, int(round(rx1_n * wf))))
+        y1 = max(y0 + 2, min(hf, int(round(ry1_n * hf))))
+        if (x1 - x0) < 16 or (y1 - y0) < 16:
+            return []
+        roi = _upscale_roi_if_small(full_rgb[y0:y1, x0:x1], min_max_dim=320)
+        sub_dets = _detect_faces_on_frame(roi, models_dir=models_dir)
+        off_x = float(x0) / float(wf)
+        off_y = float(y0) / float(hf)
+        roi_w_n = float(x1 - x0) / float(wf)
+        roi_h_n = float(y1 - y0) / float(hf)
+        projected: List[Dict[str, Any]] = []
+        for sd in sub_dets:
+            kps_proj = [
+                {
+                    "x": round(_clamp01(off_x + float(kp.get("x", 0.5)) * roi_w_n), 4),
+                    "y": round(_clamp01(off_y + float(kp.get("y", 0.5)) * roi_h_n), 4),
+                }
+                for kp in (sd.get("keypoints") or [])
+            ]
+            projected.append(
+                {
+                    "x": round(_clamp01(off_x + float(sd["x"]) * roi_w_n), 4),
+                    "y": round(_clamp01(off_y + float(sd["y"]) * roi_h_n), 4),
+                    "w": round(min(1.0, max(0.01, float(sd["w"]) * roi_w_n)), 4),
+                    "h": round(min(1.0, max(0.01, float(sd["h"]) * roi_h_n)), 4),
+                    "score": sd.get("score", 0.7),
+                    "keypoints": kps_proj,
+                    "backend": sd.get("backend", "mediapipe"),
+                }
+            )
+        return projected
+
+    for sample_ord, f_idx in enumerate(face_sample_indices):
         _, rgb = frames[f_idx]
-        dets = _detect_faces_on_frame(rgb, models_dir=models_dir)
+        dets = list(_detect_faces_on_frame(rgb, models_dir=models_dir))
+
+        # Zoom-scan each detected persistent inset so small corner webcams (~25-45px faces) are reliably found
+        for ins in insets:
+            pad_x = max(0.01, float(ins.get("w", 0.2)) * 0.04)
+            pad_y = max(0.01, float(ins.get("h", 0.2)) * 0.04)
+            ix0 = _clamp01(float(ins["x"]) - pad_x)
+            iy0 = _clamp01(float(ins["y"]) - pad_y)
+            ix1 = _clamp01(float(ins["x"]) + float(ins["w"]) + pad_x)
+            iy1 = _clamp01(float(ins["y"]) + float(ins["h"]) + pad_y)
+            for pd in _scan_roi_faces(rgb, ix0, iy0, ix1, iy1):
+                if not any(_box_iou(pd, ex) >= 0.35 for ex in dets):
+                    dets.append(pd)
+
+        # Fallback: if no insets & full-frame scan missed small faces on the first frame, probe corner quadrants
+        if not insets and not dets and sample_ord < 2:
+            for (qx0, qy0, qx1, qy1) in (
+                (0.0, 0.0, 0.40, 0.45),
+                (0.60, 0.0, 1.0, 0.45),
+                (0.0, 0.55, 0.40, 1.0),
+                (0.60, 0.55, 1.0, 1.0),
+            ):
+                for pd in _scan_roi_faces(rgb, qx0, qy0, qx1, qy1):
+                    if not any(_box_iou(pd, ex) >= 0.35 for ex in dets):
+                        dets.append(pd)
+
         for d in dets:
             cx = d["x"] + d["w"] * 0.5
             cy = d["y"] + d["h"] * 0.5
@@ -1267,6 +1348,7 @@ def detect_expression_delta_peaks(
     face_tracks: Optional[List[Dict[str, Any]]] = None,
     models_dir: Optional[Path] = None,
     landmarker: Optional[Any] = None,
+    insets: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Tracks frame-to-frame deltas on key MediaPipe FaceLandmarker reaction blendshapes
@@ -1286,9 +1368,28 @@ def detect_expression_delta_peaks(
 
     primary_box: Optional[Dict[str, float]] = None
     if face_tracks:
-        best_ft = max(face_tracks, key=lambda ft: float(ft.get("persistence", 0.0)))
+        # Prefer stationary facecam face tracks over transient scene characters for reaction blendshapes
+        ranked_fts = sorted(
+            face_tracks,
+            key=lambda ft: (
+                1 if str(ft.get("kind") or "") in {"inset_facecam", "borderless_facecam"} else 0,
+                float(ft.get("persistence", 0.0)),
+            ),
+            reverse=True,
+        )
+        best_ft = ranked_fts[0]
         if isinstance(best_ft.get("box"), dict):
             primary_box = best_ft["box"]
+    elif insets:
+        # Fallback to persistent inset ROI so FaceLandmarker zooms into corner webcams even if BlazeFace missed them
+        best_ins = max(insets, key=lambda ins: float(ins.get("border_score", 0.5)))
+        if all(k in best_ins for k in ("x", "y", "w", "h")):
+            primary_box = {
+                "x": float(best_ins["x"]),
+                "y": float(best_ins["y"]),
+                "w": float(best_ins["w"]),
+                "h": float(best_ins["h"]),
+            }
 
     # Subsample to ~2-3 fps max (cap 60 frames) if caller passed denser frames
     sampled = list(frames)
@@ -1313,8 +1414,8 @@ def detect_expression_delta_peaks(
                 roi = np.ascontiguousarray(rgb[ry0:ry1, rx0:rx1])
         else:
             roi = _resize_rgb_max_dim(rgb, 480)
-        if max(roi.shape[:2]) < 160:
-            scale = 160.0 / float(max(roi.shape[:2]))
+        if max(roi.shape[:2]) < 224:
+            scale = 224.0 / float(max(roi.shape[:2]))
             roi = cv2.resize(
                 roi,
                 (max(32, int(round(roi.shape[1] * scale))), max(32, int(round(roi.shape[0] * scale)))),
@@ -1585,6 +1686,7 @@ def analyze_project_clip(
                 sit_frames,
                 face_tracks=upgraded.get("faces") or [],
                 models_dir=models_dir,
+                insets=upgraded.get("insets") or [],
             )
             mot_peaks = detect_visual_motion_peaks(sit_frames)
             dense_cuts = detect_shot_boundaries(sit_frames) if len(sit_frames) > len(upgraded.get("sampled_frames") or []) else (upgraded.get("shot_cuts") or [])
@@ -1675,6 +1777,8 @@ def analyze_project_clip(
         "sampled_frames": frames,
         "src_width": src_w or project_state.sourceVideo.width or rep_rgb.shape[1],
         "src_height": src_h or project_state.sourceVideo.height or rep_rgb.shape[0],
+        "source_width": src_w or project_state.sourceVideo.width or rep_rgb.shape[1],
+        "source_height": src_h or project_state.sourceVideo.height or rep_rgb.shape[0],
     }
 
     if include_situational:
@@ -1691,7 +1795,10 @@ def analyze_project_clip(
                 if dense_cuts:
                     analysis["shot_cuts"] = dense_cuts
         expr_peaks = detect_expression_delta_peaks(
-            sit_frames, face_tracks=face_tracks, models_dir=models_dir
+            sit_frames,
+            face_tracks=face_tracks,
+            models_dir=models_dir,
+            insets=tagged_insets,
         )
         mot_peaks = detect_visual_motion_peaks(sit_frames)
         cand_peaks = build_candidate_event_peaks(
@@ -1963,3 +2070,959 @@ def snap_box_to_local_features(
         "is_bounded_inset": False,
         "face_anchor": face_anchor,
     }
+
+
+class _OneEuroFilter:
+    """Lightweight One-Euro low-pass filter for jitter-free dynamic crop tracking."""
+
+    def __init__(self, min_cutoff: float = 1.0, beta: float = 0.06, d_cutoff: float = 1.0) -> None:
+        self.min_cutoff = float(min_cutoff)
+        self.beta = float(beta)
+        self.d_cutoff = float(d_cutoff)
+        self._x_prev: Optional[float] = None
+        self._dx_prev: float = 0.0
+        self._t_prev: Optional[float] = None
+
+    @staticmethod
+    def _alpha(cutoff: float, dt: float) -> float:
+        tau = 1.0 / (2.0 * math.pi * max(1e-4, cutoff))
+        return 1.0 / (1.0 + tau / max(1e-4, dt))
+
+    def filter(self, t: float, x: float) -> float:
+        if self._x_prev is None or self._t_prev is None:
+            self._x_prev = float(x)
+            self._dx_prev = 0.0
+            self._t_prev = float(t)
+            return float(x)
+        dt = max(1e-3, float(t) - self._t_prev)
+        dx = (float(x) - self._x_prev) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        a = self._alpha(cutoff, dt)
+        x_hat = a * float(x) + (1.0 - a) * self._x_prev
+        self._x_prev = x_hat
+        self._dx_prev = dx_hat
+        self._t_prev = float(t)
+        return x_hat
+
+
+def _normalize_clip_mapping(clip_mapping: Optional[List[Any]]) -> List[ClipItem]:
+    if not clip_mapping:
+        return []
+    out: List[ClipItem] = []
+    for idx, item in enumerate(clip_mapping):
+        if isinstance(item, ClipItem):
+            out.append(item)
+        elif isinstance(item, dict):
+            s_start = float(item.get("sourceStart", 0.0))
+            s_end = float(item.get("sourceEnd", s_start + float(item.get("duration", 1.0))))
+            spd = float(item.get("speed", 1.0) or 1.0)
+            dur = float(item.get("duration") or max(0.05, (s_end - s_start) / max(0.25, spd)))
+            out.append(
+                ClipItem(
+                    id=str(item.get("id") or f"clip_{idx}"),
+                    title=str(item.get("title") or f"Clip {idx + 1}"),
+                    sourceStart=s_start,
+                    sourceEnd=s_end,
+                    duration=dur,
+                    timelineStart=float(item.get("timelineStart", 0.0)),
+                    speed=spd,
+                )
+            )
+    return out
+
+
+def _create_csrt_tracker() -> Optional[Any]:
+    creator = getattr(cv2, "TrackerCSRT_create", None) or getattr(
+        getattr(cv2, "legacy", None), "TrackerCSRT_create", None
+    )
+    if creator is None:
+        return None
+    try:
+        return creator()
+    except Exception:
+        return None
+
+
+def _is_abrupt_scene_cut(rgb_a: np.ndarray, rgb_b: np.ndarray) -> bool:
+    if rgb_a.shape != rgb_b.shape or rgb_a.size == 0:
+        return True
+    diff = float(np.mean(np.abs(rgb_a.astype(np.int16) - rgb_b.astype(np.int16)))) / 255.0
+    if diff > 0.28:
+        return True
+    hsv_a = cv2.cvtColor(rgb_a, cv2.COLOR_RGB2HSV)
+    hsv_b = cv2.cvtColor(rgb_b, cv2.COLOR_RGB2HSV)
+    hist_a = cv2.calcHist([hsv_a], [0, 1], None, [16, 16], [0, 180, 0, 256])
+    hist_b = cv2.calcHist([hsv_b], [0, 1], None, [16, 16], [0, 180, 0, 256])
+    cv2.normalize(hist_a, hist_a, 0, 1, cv2.NORM_MINMAX)
+    cv2.normalize(hist_b, hist_b, 0, 1, cv2.NORM_MINMAX)
+    corr = float(cv2.compareHist(hist_a, hist_b, cv2.HISTCMP_CORREL))
+    return corr < 0.50
+
+
+def _seed_lk_points(gray: np.ndarray, px: float, py: float, pw: float, ph: float) -> np.ndarray:
+    fh, fw = gray.shape[:2]
+    x0 = max(0, int(math.floor(px - 3)))
+    y0 = max(0, int(math.floor(py - 3)))
+    x1 = min(fw, int(math.ceil(px + pw + 3)))
+    y1 = min(fh, int(math.ceil(py + ph + 3)))
+    pts: Optional[np.ndarray] = None
+    if x1 - x0 >= 8 and y1 - y0 >= 8:
+        roi = gray[y0:y1, x0:x1]
+        corners = cv2.goodFeaturesToTrack(roi, maxCorners=40, qualityLevel=0.01, minDistance=4)
+        if corners is not None and len(corners) >= 6:
+            pts = corners.astype(np.float32)
+            pts[:, 0, 0] += float(x0)
+            pts[:, 0, 1] += float(y0)
+    if pts is None:
+        gx = np.linspace(max(1.0, px + pw * 0.12), min(fw - 2.0, px + pw * 0.88), 5)
+        gy = np.linspace(max(1.0, py + ph * 0.12), min(fh - 2.0, py + ph * 0.88), 5)
+        grid = np.array([[[float(x), float(y)]] for y in gy for x in gx], dtype=np.float32)
+        pts = grid
+    return pts
+
+
+def _track_direction_lk(
+    frames: List[Tuple[float, np.ndarray]],
+    anchor_idx: int,
+    step: int,
+    init_box_px: Tuple[float, float, float, float],
+) -> List[Dict[str, float]]:
+    px, py, pw, ph = init_box_px
+    fh, fw = frames[anchor_idx][1].shape[:2]
+    cx = px + pw * 0.5
+    cy = py + ph * 0.5
+    prev_rgb = frames[anchor_idx][1]
+    prev_gray = cv2.cvtColor(prev_rgb, cv2.COLOR_RGB2GRAY)
+    p0 = _seed_lk_points(prev_gray, px, py, pw, ph)
+    results: List[Dict[str, float]] = []
+
+    idx = anchor_idx + step
+    while 0 <= idx < len(frames):
+        t_i, rgb_i = frames[idx]
+        if _is_abrupt_scene_cut(prev_rgb, rgb_i):
+            break
+        gray_i = cv2.cvtColor(rgb_i, cv2.COLOR_RGB2GRAY)
+        if p0 is None or len(p0) < 3:
+            break
+        p1, st, _ = cv2.calcOpticalFlowPyrLK(
+            prev_gray, gray_i, p0, None, winSize=(21, 21), maxLevel=3
+        )
+        if p1 is None or st is None:
+            break
+        p0_back, st_back, _ = cv2.calcOpticalFlowPyrLK(
+            gray_i, prev_gray, p1, None, winSize=(21, 21), maxLevel=3
+        )
+        valid = (st.reshape(-1) == 1)
+        if p0_back is not None and st_back is not None:
+            fb_err = np.linalg.norm(p0.reshape(-1, 2) - p0_back.reshape(-1, 2), axis=1)
+            valid = valid & (st_back.reshape(-1) == 1) & (fb_err < 2.5)
+        good_new = p1.reshape(-1, 2)[valid]
+        good_old = p0.reshape(-1, 2)[valid]
+        if len(good_new) < 3:
+            break
+        dx = float(np.median(good_new[:, 0] - good_old[:, 0]))
+        dy = float(np.median(good_new[:, 1] - good_old[:, 1]))
+        cx = max(pw * 0.25, min(fw - pw * 0.25, cx + dx))
+        cy = max(ph * 0.25, min(fh - ph * 0.25, cy + dy))
+        cur_px = max(0.0, min(fw - pw, cx - pw * 0.5))
+        cur_py = max(0.0, min(fh - ph, cy - ph * 0.5))
+        results.append(
+            {
+                "t": float(t_i),
+                "cx": (cur_px + pw * 0.5) / float(fw),
+                "cy": (cur_py + ph * 0.5) / float(fh),
+                "w": pw / float(fw),
+                "h": ph / float(fh),
+            }
+        )
+        prev_rgb = rgb_i
+        prev_gray = gray_i
+        if len(good_new) < 10:
+            p0 = _seed_lk_points(gray_i, cur_px, cur_py, pw, ph)
+        else:
+            p0 = good_new.reshape(-1, 1, 2).astype(np.float32)
+        idx += step
+    return results
+
+
+def _track_direction_csrt(
+    frames: List[Tuple[float, np.ndarray]],
+    anchor_idx: int,
+    step: int,
+    init_box_px: Tuple[float, float, float, float],
+) -> Optional[List[Dict[str, float]]]:
+    tracker = _create_csrt_tracker()
+    if tracker is None:
+        return None
+    px, py, pw, ph = init_box_px
+    fh, fw = frames[anchor_idx][1].shape[:2]
+    init_rect = (
+        int(max(0, min(fw - 8, round(px)))),
+        int(max(0, min(fh - 8, round(py)))),
+        int(max(8, min(fw, round(pw)))),
+        int(max(8, min(fh, round(ph)))),
+    )
+    anchor_bgr = cv2.cvtColor(frames[anchor_idx][1], cv2.COLOR_RGB2BGR)
+    try:
+        ok_init = tracker.init(anchor_bgr, init_rect)
+        if ok_init is False:
+            return None
+    except Exception:
+        return None
+
+    prev_rgb = frames[anchor_idx][1]
+    results: List[Dict[str, float]] = []
+    idx = anchor_idx + step
+    while 0 <= idx < len(frames):
+        t_i, rgb_i = frames[idx]
+        if _is_abrupt_scene_cut(prev_rgb, rgb_i):
+            break
+        bgr_i = cv2.cvtColor(rgb_i, cv2.COLOR_RGB2BGR)
+        try:
+            ok, bbox = tracker.update(bgr_i)
+        except Exception:
+            break
+        if not ok:
+            if not results:
+                return None
+            break
+        nx, ny, nw, nh = [float(v) for v in bbox]
+        if (
+            nw < 6.0
+            or nh < 6.0
+            or nw > init_rect[2] * 2.4
+            or nw < init_rect[2] * 0.35
+            or nh > init_rect[3] * 2.4
+            or nh < init_rect[3] * 0.35
+        ):
+            break
+        bcx = nx + nw * 0.5
+        bcy = ny + nh * 0.5
+        if bcx < -0.1 * fw or bcx > 1.1 * fw or bcy < -0.1 * fh or bcy > 1.1 * fh:
+            break
+        results.append(
+            {
+                "t": float(t_i),
+                "cx": _clamp01(bcx / float(fw)),
+                "cy": _clamp01(bcy / float(fh)),
+                "w": max(0.05, min(1.0, nw / float(fw))),
+                "h": max(0.05, min(1.0, nh / float(fh))),
+            }
+        )
+        prev_rgb = rgb_i
+        idx += step
+    return results
+
+
+def _track_face_window(
+    frames: List[Tuple[float, np.ndarray]],
+    anchor_idx: int,
+    anchor_box: Dict[str, float],
+    models_dir: Optional[Path] = None,
+) -> Optional[List[Dict[str, float]]]:
+    anchor_faces = _detect_faces_on_frame(frames[anchor_idx][1], models_dir=models_dir)
+    if not anchor_faces:
+        return None
+
+    acx = anchor_box["x"] + anchor_box["w"] * 0.5
+    acy = anchor_box["y"] + anchor_box["h"] * 0.5
+
+    def _match_score(det: Dict[str, Any]) -> Tuple[bool, float]:
+        dcx = float(det["x"]) + float(det["w"]) * 0.5
+        dcy = float(det["y"]) + float(det["h"]) * 0.5
+        iou = _box_iou(det, anchor_box)
+        dist = math.hypot(dcx - acx, dcy - acy)
+        inside = (
+            anchor_box["x"] - 0.04 <= dcx <= anchor_box["x"] + anchor_box["w"] + 0.04
+            and anchor_box["y"] - 0.04 <= dcy <= anchor_box["y"] + anchor_box["h"] + 0.04
+        )
+        ok = iou >= 0.08 or inside or dist <= 0.25
+        return ok, iou - 0.5 * dist
+
+    best_f0: Optional[Dict[str, Any]] = None
+    best_sc = -1e9
+    for det in anchor_faces:
+        ok, sc = _match_score(det)
+        if ok and sc > best_sc:
+            best_sc = sc
+            best_f0 = det
+    if best_f0 is None:
+        return None
+
+    f0_cx = float(best_f0["x"]) + float(best_f0["w"]) * 0.5
+    f0_cy = float(best_f0["y"]) + float(best_f0["h"]) * 0.5
+    f0_w = max(0.02, float(best_f0["w"]))
+    f0_h = max(0.02, float(best_f0["h"]))
+    off_x_rel = (acx - f0_cx) / f0_w
+    off_y_rel = (acy - f0_cy) / f0_h
+
+    def _walk_face_dir(step: int) -> List[Dict[str, float]]:
+        out_dir: List[Dict[str, float]] = []
+        prev_face = dict(best_f0)
+        prev_rgb = frames[anchor_idx][1]
+        misses = 0
+        idx = anchor_idx + step
+        while 0 <= idx < len(frames):
+            t_i, rgb_i = frames[idx]
+            if _is_abrupt_scene_cut(prev_rgb, rgb_i):
+                break
+            dets = _detect_faces_on_frame(rgb_i, models_dir=models_dir)
+            pf_cx = float(prev_face["x"]) + float(prev_face["w"]) * 0.5
+            pf_cy = float(prev_face["y"]) + float(prev_face["h"]) * 0.5
+            matched: Optional[Dict[str, Any]] = None
+            best_s = -1e9
+            for d in dets:
+                dcx = float(d["x"]) + float(d["w"]) * 0.5
+                dcy = float(d["y"]) + float(d["h"]) * 0.5
+                iou = _box_iou(d, prev_face)
+                dist = math.hypot(dcx - pf_cx, dcy - pf_cy)
+                if iou >= 0.05 or dist <= 0.22:
+                    sc = iou - 0.6 * dist
+                    if sc > best_s:
+                        best_s = sc
+                        matched = d
+            if matched is None:
+                misses += 1
+                if misses > 2:
+                    break
+                prev_rgb = rgb_i
+                idx += step
+                continue
+            misses = 0
+            prev_face = matched
+            prev_rgb = rgb_i
+            mcx = float(matched["x"]) + float(matched["w"]) * 0.5
+            mcy = float(matched["y"]) + float(matched["h"]) * 0.5
+            mw = max(0.02, float(matched["w"]))
+            mh = max(0.02, float(matched["h"]))
+            out_dir.append(
+                {
+                    "t": float(t_i),
+                    "cx": _clamp01(mcx + off_x_rel * mw),
+                    "cy": _clamp01(mcy + off_y_rel * mh),
+                    "w": anchor_box["w"],
+                    "h": anchor_box["h"],
+                }
+            )
+            idx += step
+        return out_dir
+
+    bwd = _walk_face_dir(-1)
+    fwd = _walk_face_dir(1)
+    bwd.reverse()
+    anchor_obs = {
+        "t": float(frames[anchor_idx][0]),
+        "cx": acx,
+        "cy": acy,
+        "w": anchor_box["w"],
+        "h": anchor_box["h"],
+    }
+    return [*bwd, anchor_obs, *fwd]
+
+
+def track_subject_crop_window(
+    video_path: Union[Path, str],
+    clip_mapping: Optional[List[Any]],
+    anchor_time: float,
+    anchor_box: Union[Dict[str, float], VideoCropRect],
+    start_t: float,
+    end_t: float,
+    shot_cuts: Optional[List[float]] = None,
+    is_face_target: bool = False,
+    is_bounded_inset: bool = False,
+    panel_aspect: Optional[float] = None,
+    models_dir: Optional[Path] = None,
+) -> List[Dict[str, float]]:
+    """
+    Bidirectional pure-CPU subject tracker bounded to the anchor's shot cut.
+    Returns sparse smoothed CropKeyframe dicts [{t, x, y, w, h}, ...] in timeline seconds,
+    or [] when `is_bounded_inset=True` or motion displacement < 2.5% of frame width.
+    """
+    if is_bounded_inset:
+        return []
+
+    vid_path = Path(video_path)
+    if not vid_path.is_file():
+        return []
+
+    if isinstance(anchor_box, VideoCropRect):
+        raw_x, raw_y, raw_w, raw_h = anchor_box.x, anchor_box.y, anchor_box.w, anchor_box.h
+    else:
+        raw_x = float(anchor_box.get("x", 0.0))
+        raw_y = float(anchor_box.get("y", 0.0))
+        raw_w = float(anchor_box.get("w", 1.0))
+        raw_h = float(anchor_box.get("h", 1.0))
+
+    ax = max(0.0, min(0.95, float(raw_x)))
+    ay = max(0.0, min(0.95, float(raw_y)))
+    aw = max(0.05, min(1.0 - ax, float(raw_w)))
+    ah = max(0.05, min(1.0 - ay, float(raw_h)))
+    anch_dict = {"x": ax, "y": ay, "w": aw, "h": ah}
+
+    s_raw = max(0.0, float(start_t))
+    e_raw = max(s_raw, float(end_t))
+    if e_raw - s_raw < 0.25:
+        return []
+    anch_t = max(s_raw, min(e_raw, float(anchor_time)))
+
+    eff_start, eff_end = s_raw, e_raw
+    for ct_raw in sorted(float(c) for c in (shot_cuts or [])):
+        if s_raw + 0.05 < ct_raw <= anch_t - 0.02:
+            eff_start = max(eff_start, ct_raw)
+        elif anch_t + 0.02 <= ct_raw < e_raw - 0.05:
+            eff_end = min(eff_end, ct_raw)
+    if eff_end - eff_start < 0.25:
+        return []
+
+    clips = _normalize_clip_mapping(clip_mapping)
+
+    def _build_sample_grid(target_fps: float, max_samples: int) -> List[float]:
+        span = eff_end - eff_start
+        n_steps = min(max_samples, max(3, int(math.ceil(span * target_fps)) + 1))
+        grid = [round(eff_start + (span * i) / float(n_steps - 1), 3) for i in range(n_steps)]
+        anch_r = round(anch_t, 3)
+        if all(abs(g - anch_r) > 0.02 for g in grid):
+            grid.append(anch_r)
+            grid.sort()
+        return grid
+
+    obs: Optional[List[Dict[str, float]]] = None
+    src_w, src_h = 0, 0
+
+    if is_face_target:
+        face_times = _build_sample_grid(4.5, 55)
+        f_frames, src_w, src_h = sample_timeline_frames_pyav(
+            vid_path, clips, target_tl_times=face_times, max_dim=640
+        )
+        if len(f_frames) >= 2:
+            f_anch_idx = min(range(len(f_frames)), key=lambda i: abs(f_frames[i][0] - anch_t))
+            obs = _track_face_window(f_frames, f_anch_idx, anch_dict, models_dir=models_dir)
+
+    if obs is None or len(obs) < 2:
+        obj_times = _build_sample_grid(10.0, 100)
+        o_frames, o_src_w, o_src_h = sample_timeline_frames_pyav(
+            vid_path, clips, target_tl_times=obj_times, max_dim=480
+        )
+        if o_src_w > 0 and o_src_h > 0:
+            src_w, src_h = o_src_w, o_src_h
+        if len(o_frames) < 2:
+            return []
+        o_anch_idx = min(range(len(o_frames)), key=lambda i: abs(o_frames[i][0] - anch_t))
+        fh, fw = o_frames[o_anch_idx][1].shape[:2]
+        init_px = (ax * fw, ay * fh, aw * fw, ah * fh)
+
+        fwd_obs = _track_direction_csrt(o_frames, o_anch_idx, 1, init_px)
+        bwd_obs = _track_direction_csrt(o_frames, o_anch_idx, -1, init_px)
+        if fwd_obs is None and o_anch_idx < len(o_frames) - 1:
+            fwd_obs = _track_direction_lk(o_frames, o_anch_idx, 1, init_px)
+        if bwd_obs is None and o_anch_idx > 0:
+            bwd_obs = _track_direction_lk(o_frames, o_anch_idx, -1, init_px)
+        fwd_list = fwd_obs or []
+        bwd_list = list(reversed(bwd_obs or []))
+        anchor_obs = {
+            "t": float(o_frames[o_anch_idx][0]),
+            "cx": ax + aw * 0.5,
+            "cy": ay + ah * 0.5,
+            "w": aw,
+            "h": ah,
+        }
+        obs = [*bwd_list, anchor_obs, *fwd_list]
+
+    if not obs or len(obs) < 2:
+        return []
+
+    raw_disp_x = max(o["cx"] for o in obs) - min(o["cx"] for o in obs)
+    raw_disp_y = max(o["cy"] for o in obs) - min(o["cy"] for o in obs)
+    if raw_disp_x < 0.025 and raw_disp_y < 0.025:
+        return []
+
+    crop_w, crop_h = aw, ah
+    if panel_aspect is not None and panel_aspect > 0 and src_w > 0 and src_h > 0:
+        src_aspect = float(src_w) / max(1.0, float(src_h))
+        target_norm_ratio = float(panel_aspect) / max(1e-4, src_aspect)
+        cur_norm_ratio = aw / max(1e-4, ah)
+        if abs(cur_norm_ratio - target_norm_ratio) / max(1e-4, target_norm_ratio) > 0.08:
+            from services.canvas_geometry import project_subject_crop_to_panel
+
+            proj = project_subject_crop_to_panel(
+                anch_dict,
+                src_w,
+                src_h,
+                int(round(float(panel_aspect) * 1000.0)),
+                1000,
+                padding=0.04,
+            )
+            crop_w = max(0.05, min(1.0, float(proj["w"])))
+            crop_h = max(0.05, min(1.0, float(proj["h"])))
+
+    filt_cx = _OneEuroFilter(min_cutoff=1.1, beta=0.06, d_cutoff=1.0)
+    filt_cy = _OneEuroFilter(min_cutoff=1.1, beta=0.06, d_cutoff=1.0)
+    smoothed: List[Tuple[float, float, float]] = []
+    for o in obs:
+        scx = filt_cx.filter(o["t"], o["cx"])
+        scy = filt_cy.filter(o["t"], o["cy"])
+        smoothed.append((float(o["t"]), scx, scy))
+
+    sm_disp_x = max(p[1] for p in smoothed) - min(p[1] for p in smoothed)
+    sm_disp_y = max(p[2] for p in smoothed) - min(p[2] for p in smoothed)
+    if sm_disp_x < 0.020 and sm_disp_y < 0.020:
+        return []
+
+    t_min = smoothed[0][0]
+    t_max = smoothed[-1][0]
+    span = t_max - t_min
+    if span < 0.2:
+        return []
+
+    n_kf = min(25, max(2, int(round(span / 0.30)) + 1))
+    keyframes: List[Dict[str, float]] = []
+    sm_idx = 0
+    for k in range(n_kf):
+        tk = t_min + (span * k) / float(n_kf - 1)
+        while sm_idx + 1 < len(smoothed) and smoothed[sm_idx + 1][0] < tk:
+            sm_idx += 1
+        if sm_idx + 1 >= len(smoothed) or tk <= smoothed[0][0]:
+            _, cx_k, cy_k = smoothed[min(sm_idx, len(smoothed) - 1)]
+        else:
+            t0, cx0, cy0 = smoothed[sm_idx]
+            t1, cx1, cy1 = smoothed[sm_idx + 1]
+            alpha = (tk - t0) / max(1e-4, t1 - t0)
+            alpha = max(0.0, min(1.0, alpha))
+            cx_k = cx0 + (cx1 - cx0) * alpha
+            cy_k = cy0 + (cy1 - cy0) * alpha
+        kx = max(0.0, min(1.0 - crop_w, cx_k - crop_w * 0.5))
+        ky = max(0.0, min(1.0 - crop_h, cy_k - crop_h * 0.5))
+        keyframes.append(
+            {
+                "t": round(tk, 3),
+                "x": round(kx, 4),
+                "y": round(ky, 4),
+                "w": round(crop_w, 4),
+                "h": round(crop_h, 4),
+            }
+        )
+
+    return keyframes
+
+
+def _render_crop_onto_panel(
+    src_rgb: np.ndarray,
+    crop_dict: Dict[str, Any],
+    panel_w: int,
+    panel_h: int,
+) -> np.ndarray:
+    """Renders a normalized crop box from `src_rgb` onto a `(panel_h, panel_w, 3)` RGB panel."""
+    if panel_w < 2 or panel_h < 2 or src_rgb is None or src_rgb.size == 0:
+        return np.zeros((max(2, panel_h), max(2, panel_w), 3), dtype=np.uint8)
+    sh, sw = src_rgb.shape[:2]
+    cx = max(0.0, min(0.95, float(crop_dict.get("x", 0.0))))
+    cy = max(0.0, min(0.95, float(crop_dict.get("y", 0.0))))
+    cw = max(0.05, min(1.0 - cx, float(crop_dict.get("w", 1.0))))
+    ch = max(0.05, min(1.0 - cy, float(crop_dict.get("h", 1.0))))
+    fit_mode = str(crop_dict.get("fitMode") or "cover").lower()
+
+    x0 = max(0, min(sw - 2, int(round(cx * sw))))
+    y0 = max(0, min(sh - 2, int(round(cy * sh))))
+    x1 = max(x0 + 2, min(sw, int(round((cx + cw) * sw))))
+    y1 = max(y0 + 2, min(sh, int(round((cy + ch) * sh))))
+    roi = src_rgb[y0:y1, x0:x1]
+    rh, rw = roi.shape[:2]
+    if rw < 1 or rh < 1:
+        return np.zeros((panel_h, panel_w, 3), dtype=np.uint8)
+
+    if fit_mode == "contain":
+        scale = min(float(panel_w) / float(rw), float(panel_h) / float(rh))
+        tw = max(1, min(panel_w, int(round(rw * scale))))
+        th = max(1, min(panel_h, int(round(rh * scale))))
+        resized = cv2.resize(roi, (tw, th), interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
+        out = np.zeros((panel_h, panel_w, 3), dtype=np.uint8)
+        ox = (panel_w - tw) // 2
+        oy = (panel_h - th) // 2
+        out[oy : oy + th, ox : ox + tw] = resized
+        return out
+
+    # Cover mode: scale to fill panel and center-crop excess
+    scale = max(float(panel_w) / float(rw), float(panel_h) / float(rh))
+    tw = max(panel_w, int(round(rw * scale)))
+    th = max(panel_h, int(round(rh * scale)))
+    resized = cv2.resize(roi, (tw, th), interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
+    sx0 = max(0, (tw - panel_w) // 2)
+    sy0 = max(0, (th - panel_h) // 2)
+    return np.ascontiguousarray(resized[sy0 : sy0 + panel_h, sx0 : sx0 + panel_w])
+
+
+def _parse_hex_rgb(
+    hex_color: Optional[str],
+    fallback: Tuple[int, int, int] = (239, 68, 68),
+) -> Tuple[int, int, int]:
+    """Parses `#RRGGBB` or `#RGB` into `(r, g, b)` for RGB-ordered OpenCV canvases."""
+    raw = str(hex_color or "").strip().lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(ch * 2 for ch in raw)
+    if len(raw) == 6:
+        try:
+            return (int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16))
+        except ValueError:
+            return fallback
+    return fallback
+
+
+def _apply_active_zoom_to_canvas(
+    canvas: np.ndarray,
+    zooms: List[Any],
+    tl_time: float,
+) -> np.ndarray:
+    """
+    Simulates active `tracks.zooms` at `tl_time` onto an RGB canvas frame,
+    matching `ffmpeg_render._build_zoom_vf_filters`.
+    """
+    valid_zooms = [z for z in (zooms or []) if float(z.end) > float(z.start) + 0.05]
+    if not valid_zooms or canvas is None or canvas.size == 0:
+        return canvas
+    t = float(tl_time)
+    active_scale = 1.0
+    active_fx = 0.5
+    active_fy = 0.5
+    for z in valid_zooms:
+        s_t = max(0.0, float(z.start))
+        e_t = max(s_t + 0.05, float(z.end))
+        if not (s_t <= t <= e_t):
+            continue
+        span = max(0.05, e_t - s_t)
+        prog = max(0.0, min(1.0, (t - s_t) / span))
+        st_sc = max(1.0, min(3.0, float(z.startScale)))
+        en_sc = max(1.0, min(3.0, float(z.endScale)))
+        kind = str(getattr(z, "kind", "punch_in") or "punch_in")
+        easing = str(getattr(z, "easing", "ease_in_out") or "ease_in_out")
+        if kind == "punch_in" or easing == "instant":
+            z_sc = en_sc
+        elif easing == "linear":
+            z_sc = st_sc + (en_sc - st_sc) * prog
+        else:
+            z_sc = st_sc + (en_sc - st_sc) * (0.5 - 0.5 * math.cos(math.pi * prog))
+        active_scale = z_sc
+        active_fx = _clamp01(float(z.focusX))
+        active_fy = _clamp01(float(z.focusY))
+
+    if active_scale <= 1.005:
+        return canvas
+
+    out_h, out_w = canvas.shape[:2]
+    scaled_w = max(out_w, (int(out_w * active_scale) // 2) * 2)
+    scaled_h = max(out_h, (int(out_h * active_scale) // 2) * 2)
+    if scaled_w <= out_w and scaled_h <= out_h:
+        return canvas
+    scaled = cv2.resize(canvas, (scaled_w, scaled_h), interpolation=cv2.INTER_LINEAR)
+    ox = max(0, min(scaled_w - out_w, int(round((scaled_w - out_w) * active_fx))))
+    oy = max(0, min(scaled_h - out_h, int(round((scaled_h - out_h) * active_fy))))
+    return np.ascontiguousarray(scaled[oy : oy + out_h, ox : ox + out_w])
+
+
+def _render_active_drawings_onto_canvas(
+    canvas: np.ndarray,
+    drawings: List[Any],
+    tl_time: float,
+) -> np.ndarray:
+    """
+    Paints active `tracks.drawings` at `tl_time` onto an RGB canvas frame in memory
+    (supporting static and keyframed `freehand`, `highlight`, `line`, `arrow`, `rect`, `circle`).
+    """
+    if canvas is None or canvas.size == 0 or not drawings:
+        return canvas
+    t = float(tl_time)
+    active = [
+        d
+        for d in drawings
+        if float(d.end) > float(d.start) + 0.05 and float(d.start) <= t <= float(d.end)
+    ]
+    if not active:
+        return canvas
+
+    from services.canvas_geometry import interpolate_drawing_points_at_time
+
+    out = canvas.copy()
+    out_h, out_w = out.shape[:2]
+    min_dim = min(out_w, out_h)
+
+    for d in active:
+        pts_norm = interpolate_drawing_points_at_time(d, t)
+        if len(pts_norm) < 2:
+            continue
+        px_pts = [
+            (
+                int(round(_clamp01(p.x) * (out_w - 1))),
+                int(round(_clamp01(p.y) * (out_h - 1))),
+            )
+            for p in pts_norm
+        ]
+        color_rgb = _parse_hex_rgb(getattr(d, "color", "#EF4444"))
+        stroke_px = max(2, int(round(float(getattr(d, "strokeWidth", 6) or 6) * (min_dim / 460.0))))
+        raw_opacity = getattr(d, "opacity", 1.0)
+        eff_opacity = max(0.05, min(1.0, float(1.0 if raw_opacity is None else raw_opacity)))
+        tool = str(getattr(d, "tool", "arrow") or "arrow").lower()
+        if tool == "highlight":
+            eff_opacity = min(eff_opacity, 0.45)
+
+        target = out.copy() if eff_opacity < 0.99 else out
+        x0, y0 = px_pts[0]
+        x1, y1 = px_pts[-1]
+
+        if tool == "freehand":
+            cv2.polylines(
+                target,
+                [np.array(px_pts, dtype=np.int32)],
+                False,
+                color_rgb,
+                stroke_px,
+                cv2.LINE_AA,
+            )
+        elif tool == "highlight":
+            cv2.polylines(
+                target,
+                [np.array(px_pts, dtype=np.int32)],
+                False,
+                color_rgb,
+                max(4, int(round(stroke_px * 2.4))),
+                cv2.LINE_AA,
+            )
+        elif tool == "line":
+            cv2.line(target, (x0, y0), (x1, y1), color_rgb, stroke_px, cv2.LINE_AA)
+        elif tool == "arrow":
+            dx, dy = float(x1 - x0), float(y1 - y0)
+            seg_len = math.hypot(dx, dy)
+            if seg_len >= 1.0:
+                head_len = min(seg_len * 0.45, max(16.0, float(stroke_px) * 2.6))
+                head_hw = head_len * 0.55
+                ux, uy = dx / seg_len, dy / seg_len
+                bx = x1 - ux * head_len
+                by = y1 - uy * head_len
+                lx, ly = bx - uy * head_hw, by + ux * head_hw
+                rx, ry = bx + uy * head_hw, by - ux * head_hw
+                cv2.line(
+                    target,
+                    (x0, y0),
+                    (int(round(bx)), int(round(by))),
+                    color_rgb,
+                    stroke_px,
+                    cv2.LINE_AA,
+                )
+                head_poly = np.array(
+                    [
+                        [x1, y1],
+                        [int(round(lx)), int(round(ly))],
+                        [int(round(rx)), int(round(ry))],
+                    ],
+                    dtype=np.int32,
+                )
+                cv2.fillConvexPoly(target, head_poly, color_rgb, cv2.LINE_AA)
+        elif tool == "rect":
+            cv2.rectangle(
+                target,
+                (min(x0, x1), min(y0, y1)),
+                (max(x0, x1), max(y0, y1)),
+                color_rgb,
+                stroke_px,
+                cv2.LINE_AA,
+            )
+        elif tool == "circle":
+            cx = int(round((x0 + x1) * 0.5))
+            cy = int(round((y0 + y1) * 0.5))
+            rx = max(3, int(round(abs(x1 - x0) * 0.5)))
+            ry = max(3, int(round(abs(y1 - y0) * 0.5)))
+            cv2.ellipse(
+                target,
+                (cx, cy),
+                (rx, ry),
+                0.0,
+                0.0,
+                360.0,
+                color_rgb,
+                stroke_px,
+                cv2.LINE_AA,
+            )
+
+        if eff_opacity < 0.99:
+            cv2.addWeighted(target, eff_opacity, out, 1.0 - eff_opacity, 0.0, dst=out)
+
+    return out
+
+
+def render_composed_canvas_frame(
+    raw_rgb: np.ndarray,
+    project_state: ProjectState,
+    tl_time: float = 0.0,
+    max_dim: int = 720,
+    secondary_frames: Optional[Dict[str, np.ndarray]] = None,
+    include_zooms: bool = True,
+    include_drawings: bool = True,
+) -> bytes:
+    """
+    Renders the exact live composed workspace canvas (`targetAspectRatio`, `timedCrops`,
+    `crop`, `splitScreen`, active `tracks.zooms`, and active `tracks.drawings`) from
+    `raw_rgb` purely in memory via OpenCV and returns JPEG bytes for Vision awareness.
+    """
+    from services.canvas_geometry import (
+        _extract_rect_coords,
+        get_split_panel_spec,
+        interpolate_crop_at_time,
+        resolve_active_framing_at_time,
+        resolve_canvas_dimensions,
+    )
+
+    ws = project_state.workspaceState
+    canon_w, canon_h = resolve_canvas_dimensions(ws.targetAspectRatio)
+    scale = min(1.0, float(max_dim) / float(max(canon_w, canon_h)))
+    out_w = max(64, int(round(canon_w * scale)) & ~1)
+    out_h = max(64, int(round(canon_h * scale)) & ~1)
+    canvas = np.zeros((out_h, out_w, 3), dtype=np.uint8)
+
+    active_crop, active_split = resolve_active_framing_at_time(ws, tl_time)
+    if active_split is not None:
+        tr = max(0.15, min(0.85, float(active_split.topRatio or 0.5)))
+        is_horiz = str(active_split.mode or "vertical") == "horizontal"
+        rects = (
+            {
+                "top": (0, 0, max(2, int(round(out_w * tr))), out_h),
+                "bottom": (max(2, int(round(out_w * tr))), 0, out_w, out_h),
+            }
+            if is_horiz
+            else {
+                "top": (0, 0, out_w, max(2, int(round(out_h * tr)))),
+                "bottom": (0, max(2, int(round(out_h * tr))), out_w, out_h),
+            }
+        )
+        for pkey, (px0, py0, px1, py1) in rects.items():
+            src_id, crop_en, eff = get_split_panel_spec(active_split, pkey)
+            p_src = (
+                secondary_frames.get(src_id, raw_rgb)
+                if secondary_frames and src_id != "primary"
+                else raw_rgb
+            )
+            panel_obj = active_split.bottomPanel if pkey == "bottom" else active_split.topPanel
+            raw_panel_crop = (
+                panel_obj.crop
+                if panel_obj is not None and getattr(panel_obj, "crop", None) is not None
+                else (active_split.bottomCrop if pkey == "bottom" else active_split.topCrop)
+            )
+            if crop_en and raw_panel_crop is not None:
+                interp = interpolate_crop_at_time(raw_panel_crop, tl_time)
+                ix, iy, iw, ih = _extract_rect_coords(interp)
+                eff = {
+                    "x": ix,
+                    "y": iy,
+                    "w": iw,
+                    "h": ih,
+                    "fitMode": str(getattr(interp, "fitMode", "cover") or "cover"),
+                }
+            panel_img = _render_crop_onto_panel(p_src, eff, max(2, px1 - px0), max(2, py1 - py0))
+            canvas[py0:py1, px0:px1] = panel_img
+    elif active_crop is not None:
+        ax, ay, aw, ah = _extract_rect_coords(active_crop)
+        eff_single = {
+            "x": ax,
+            "y": ay,
+            "w": aw,
+            "h": ah,
+            "fitMode": str(getattr(active_crop, "fitMode", "cover") or "cover"),
+        }
+        canvas = _render_crop_onto_panel(raw_rgb, eff_single, out_w, out_h)
+    else:
+        # Uncropped container fits whole frame inside target canvas ratio (letterboxed on 9:16)
+        sh, sw = raw_rgb.shape[:2]
+        src_ar = float(sw) / max(1.0, float(sh))
+        canv_ar = float(canon_w) / float(canon_h)
+        default_fit = "contain" if abs(src_ar - canv_ar) > 0.08 else "cover"
+        eff_single = {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0, "fitMode": default_fit}
+        canvas = _render_crop_onto_panel(raw_rgb, eff_single, out_w, out_h)
+
+    if include_zooms and getattr(project_state.tracks, "zooms", None):
+        canvas = _apply_active_zoom_to_canvas(canvas, project_state.tracks.zooms, tl_time)
+    if include_drawings and getattr(project_state.tracks, "drawings", None):
+        canvas = _render_active_drawings_onto_canvas(canvas, project_state.tracks.drawings, tl_time)
+
+    return encode_rgb_to_jpeg(canvas, quality=85)
+
+
+def track_drawing_points_window(
+    video_path: Union[Path, str],
+    clip_mapping: Optional[List[Any]],
+    anchor_time: float,
+    points: List[Dict[str, float]],
+    start_t: float,
+    end_t: float,
+    shot_cuts: Optional[List[float]] = None,
+    is_face_target: bool = False,
+    models_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Tracks a moving subject referenced by normalized source-space `points` over `[start_t, end_t]`
+    using `track_subject_crop_window` and translates every drawing point along the tracked
+    trajectory. Returns `[{"t": float, "points": [{"x": float, "y": float}, ...]}, ...]` or `[]`
+    if the object is stationary (< 2.5% displacement).
+    """
+    if not points:
+        return []
+    xs = [float(p.get("x", 0.5)) for p in points if isinstance(p, dict)]
+    ys = [float(p.get("y", 0.5)) for p in points if isinstance(p, dict)]
+    if not xs or not ys:
+        return []
+
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    anch_cx = (min_x + max_x) * 0.5
+    anch_cy = (min_y + max_y) * 0.5
+    # Circle drawings pass [center, radius_edge] — keep centroid on center point if radius > span
+    if len(xs) == 2 and len(ys) == 2:
+        dx_r = abs(xs[1] - xs[0])
+        dy_r = abs(ys[1] - ys[0])
+        rad = max(0.06, math.hypot(dx_r, dy_r))
+        anch_cx, anch_cy = xs[0], ys[0]
+        bw = min(0.95, max(0.08, rad * 2.0))
+        bh = min(0.95, max(0.08, rad * 2.0))
+    else:
+        bw = min(0.95, max(0.08, (max_x - min_x) * 1.25))
+        bh = min(0.95, max(0.08, (max_y - min_y) * 1.25))
+
+    anch_box = {
+        "x": round(max(0.0, min(0.95, anch_cx - bw * 0.5)), 4),
+        "y": round(max(0.0, min(0.95, anch_cy - bh * 0.5)), 4),
+        "w": round(max(0.05, min(1.0, bw)), 4),
+        "h": round(max(0.05, min(1.0, bh)), 4),
+    }
+    crop_kfs = track_subject_crop_window(
+        video_path=video_path,
+        clip_mapping=clip_mapping,
+        anchor_time=anchor_time,
+        anchor_box=anch_box,
+        start_t=start_t,
+        end_t=end_t,
+        shot_cuts=shot_cuts,
+        is_face_target=is_face_target,
+        is_bounded_inset=False,
+        panel_aspect=None,
+        models_dir=models_dir,
+    )
+    if len(crop_kfs) < 2:
+        return []
+
+    out_kfs: List[Dict[str, Any]] = []
+    for kf in crop_kfs:
+        cx_k = float(kf["x"]) + float(kf["w"]) * 0.5
+        cy_k = float(kf["y"]) + float(kf["h"]) * 0.5
+        dx = cx_k - anch_cx
+        dy = cy_k - anch_cy
+        shifted_pts = [
+            {
+                "x": round(_clamp01(float(p["x"]) + dx), 4),
+                "y": round(_clamp01(float(p["y"]) + dy), 4),
+            }
+            for p in points
+            if isinstance(p, dict) and "x" in p and "y" in p
+        ]
+        if shifted_pts:
+            out_kfs.append({"t": round(float(kf["t"]), 3), "points": shifted_pts})
+
+    return out_kfs if len(out_kfs) >= 2 else []
+

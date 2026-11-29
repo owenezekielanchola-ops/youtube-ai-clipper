@@ -43,10 +43,10 @@ function normalizedCropBox(crop?: VideoCropRect | null): {
   if (!crop) {
     return { x: 0, y: 0, w: 1, h: 1, fitMode: 'contain' };
   }
-  const x = Math.max(0, Math.min(0.9, Number(crop.x ?? 0)));
-  const y = Math.max(0, Math.min(0.9, Number(crop.y ?? 0)));
-  const w = Math.max(0.1, Math.min(1 - x, Number(crop.w ?? 1)));
-  const h = Math.max(0.1, Math.min(1 - y, Number(crop.h ?? 1)));
+  const x = Math.max(0, Math.min(0.95, Number(crop.x ?? 0)));
+  const y = Math.max(0, Math.min(0.95, Number(crop.y ?? 0)));
+  const w = Math.max(0.05, Math.min(1 - x, Number(crop.w ?? 1)));
+  const h = Math.max(0.05, Math.min(1 - y, Number(crop.h ?? 1)));
   const fitMode = crop.fitMode === 'cover' ? 'cover' : 'contain';
   return { x, y, w, h, fitMode };
 }
@@ -157,9 +157,12 @@ export function transformDrawingPoints(
         : 9;
   const srcAspect = srcW / Math.max(1, srcH);
 
-  const avgY = points.reduce((acc, pt) => acc + pt.y, 0) / points.length;
+  const isPrevHoriz = prev.splitScreen?.mode === 'horizontal';
+  const avgAxis = isPrevHoriz
+    ? points.reduce((acc, pt) => acc + pt.x, 0) / points.length
+    : points.reduce((acc, pt) => acc + pt.y, 0) / points.length;
   const prevTopRatio = Math.max(0.15, Math.min(0.85, prev.splitScreen?.topRatio ?? 0.5));
-  const preferBottom = Boolean(prev.splitScreen?.enabled && avgY > prevTopRatio);
+  const preferBottom = Boolean(prev.splitScreen?.enabled && avgAxis > prevTopRatio);
 
   const prevFit = resolveFitRectForLayout(prev, srcAspect, preferBottom);
   const nextFit = resolveFitRectForLayout(next, srcAspect, preferBottom);
@@ -272,5 +275,13 @@ export function transformDrawingsForLayoutChange(
   return drawings.map((d) => ({
     ...d,
     points: transformDrawingPoints(d.points, prev, next),
+    ...(d.keyframes && d.keyframes.length > 0
+      ? {
+          keyframes: d.keyframes.map((kf) => ({
+            t: kf.t,
+            points: transformDrawingPoints(kf.points, prev, next),
+          })),
+        }
+      : {}),
   }));
 }
